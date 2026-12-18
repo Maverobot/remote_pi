@@ -14,17 +14,31 @@ const CONFIG_FILE = path.join(CONFIG_DIR, "config.json");
  */
 export const kDefaultRelayUrl = "https://relay-rp1.jacobmoura.work";
 
-export type RemotePiConfig = { relay?: string };
+export type AutoConnect = "off" | "mesh" | "relay";
+export type RemotePiConfig = { relay?: string; auto_connect?: AutoConnect };
 
-export function loadConfig(): RemotePiConfig {
+/** Without a local config or an explicit user setting, join the mesh and start the relay. */
+export const kDefaultAutoConnect: AutoConnect = "relay";
+
+export function effectiveAutoConnect(config: RemotePiConfig): AutoConnect {
+  // loadConfig reads unvalidated JSON. Only an absent key gets the default.
+  const value = config.auto_connect;
+  if (value === undefined) return kDefaultAutoConnect;
+  return value === "mesh" || value === "relay" ? value : "off";
+}
+
+// Startup reads auto_connect and the relay URL separately: corruption between
+// reads can still lead to a connection using the default URL. Invalid UTF-8 in
+// the key decodes to a replacement character, so the missing-key default (relay) applies.
+export function loadConfig(file = CONFIG_FILE): RemotePiConfig {
   try {
-    const raw = fs.readFileSync(CONFIG_FILE, "utf8");
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object") return {};
-    return parsed as RemotePiConfig;
-  } catch {
-    return {};
+    const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as RemotePiConfig;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return {};
   }
+  // An unreadable or malformed file may contain an opt-out. Never assume relay.
+  return { auto_connect: "off" };
 }
 
 export function saveConfig(patch: Partial<RemotePiConfig>): void {

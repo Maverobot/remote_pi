@@ -9,7 +9,7 @@ import { EventEmitter } from "node:events";
 import { decodeServer } from "./protocol/codec.js";
 import type { ServerMessage } from "./protocol/types.js";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -141,6 +141,9 @@ vi.mock("./pairing/storage.js", async (importOriginal) => {
 
 // ── Mock config (no real fs writes) ───────────────────────────────────────────
 
+// Preserve opt-in startup for existing tests. Auto-connect tests also exercise
+// absent and invalid values, as read from unvalidated JSON.
+let _userConfig: { auto_connect?: unknown } = { auto_connect: "off" };
 let _savedRelayUrl: string | null = null;
 const _setRelayCalls: string[] = [];
 
@@ -149,6 +152,7 @@ vi.mock("./config.js", async (importOriginal) => {
   return {
     ...orig,
     loadConfig: vi.fn().mockImplementation(() => ({
+      ..._userConfig,
       ...(_savedRelayUrl ? { relay: _savedRelayUrl } : {}),
     })),
     saveConfig: vi.fn().mockImplementation((patch: { relay?: string }) => {
@@ -225,6 +229,7 @@ vi.mock("./mesh/self_revoke.js", async (importOriginal) => {
 });
 
 // Import AFTER mocks
+const { loadConfig: loadUserConfig, effectiveAutoConnect } = await vi.importActual<typeof import("./config.js")>("./config.js");
 const indexModule = await import("./index.js");
 const {
   default: extension,
@@ -6846,6 +6851,354 @@ describe("same-folder same-name → #N suffix (no refusal)", () => {
       delete process.env["REMOTE_PI_DIRECT_CONFIG"];
       _resetCwdLockForTest();
     }
+  });
+});
+
+describe("global auto_connect", () => {
+  const savedArgv = process.argv;
+  const interactiveCtx = (cwd: string) => ({
+    ...makeMockCtx(cwd),
+    ui: { notify: vi.fn(), input: vi.fn(), select: vi.fn() },
+  });
+  let ctx: ReturnType<typeof interactiveCtx> & { mode?: string };
+  let harness: ReturnType<typeof captureEventHarness>;
+  let root: CmdHandler;
+
+  beforeEach(async () => {
+    process.argv = ["node", "pi"];
+    vi.stubEnv("REMOTE_PI_DIRECT_CONFIG", undefined);
+    vi.stubEnv("REMOTE_PI_DAEMON", undefined);
+    _userConfig = {};
+    _knownPeers.length = 0;
+    _removedPeers.length = 0;
+    _defaultConnectImpl = async () => undefined;
+    ctx = interactiveCtx(mkdtempSync(join(tmpdir(), "pi-auto-connect-")));
+    _setDisposedForTest(false);
+    _resetAutoInitedForTest();
+    root = captureHandler("remote-pi");
+    await root("stop", ctx);
+    _resetCwdLockForTest();
+    relayInstances.length = 0;
+    harness = captureEventHarness();
+  });
+
+  afterEach(async () => {
+    await root("stop", ctx);
+    _setDisposedForTest(false);
+    _resetAutoInitedForTest();
+    _resetCwdLockForTest();
+    _userConfig = { auto_connect: "off" };
+    process.argv = savedArgv;
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    rmSync(ctx.cwd, { recursive: true, force: true });
+  });
+
+  function expectNoSetup() {
+    expect(ctx.ui.input).not.toHaveBeenCalled();
+    expect(ctx.ui.select).not.toHaveBeenCalled();
+    expect(existsSync(join(ctx.cwd, ".pi/remote-pi/config.json"))).toBe(false);
+  }
+
+  async function expectIdleOnStart() {
+    const lock = vi.spyOn(await import("./session/cwd_lock.js"), "acquireCwdLock");
+    harness.handler("session_start")({ type: "session_start" }, ctx);
+    // Let queued roots reach wizard input or their first reservation attempt.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(lock).not.toHaveBeenCalled();
+    expect(_hasMeshNodeForTest()).toBe(false);
+    expect(relayInstances).toHaveLength(0);
+  }
+
+  async function expectIdleOnBootAndReplacement() {
+    await expectIdleOnStart();
+    await harness.handler("session_shutdown")({ type: "session_shutdown", reason: "resume" });
+    await expectIdleOnStart();
+    expectNoSetup();
+  }
+
+  test.each([
+    { config: {}, relay: true },
+    { config: { auto_connect: "mesh" }, relay: false },
+    { config: { auto_connect: "relay" }, relay: true },
+  ])("TUI boot and replacement apply $config without setup", async ({ config, relay }) => {
+    _userConfig = config;
+    ctx.mode = "tui";
+    // The SDK mode takes precedence over tokens which look like flags.
+    process.argv.push("--print");
+    for (const replacement of [false, true]) {
+      if (replacement) {
+        await harness.handler("session_shutdown")({ type: "session_shutdown", reason: "resume" });
+        expect(_hasMeshNodeForTest()).toBe(false);
+        ctx.ui.notify.mockClear();
+      }
+      harness.handler("session_start")({ type: "session_start" }, ctx);
+      await vi.waitFor(() => expect(ctx.ui.notify).toHaveBeenCalledWith(
+        expect.stringContaining(`Local mesh: connected as "${basename(ctx.cwd)}"`), "info",
+      ));
+      expect(_getState()).toBe(relay ? "started" : "idle");
+      expect(relayInstances).toHaveLength(relay ? (replacement ? 2 : 1) : 0);
+      expectNoSetup();
+    }
+  });
+
+  test.each(["off", "unexpected", false, null])("%j stays idle", async (value) => {
+    _userConfig = { auto_connect: value };
+    await expectIdleOnStart();
+    expectNoSetup();
+  });
+
+  test.each([
+    ["off", "off"],
+    ["mesh", "mesh"],
+    ["relay", "relay"],
+    ["unexpected", "off"],
+  ])("auto_connect %s in the user config file resolves to %s", (value, expected) => {
+    const file = join(ctx.cwd, "config.json");
+    writeFileSync(file, JSON.stringify({ auto_connect: value }));
+    expect(effectiveAutoConnect(loadUserConfig(file))).toBe(expected);
+  });
+
+  test.each(["{", "null", "[]", "42", '"relay"'])("invalid user config %s fails closed", async (raw) => {
+    const file = join(ctx.cwd, "config.json");
+    writeFileSync(file, raw);
+    _userConfig = loadUserConfig(file);
+    await expectIdleOnBootAndReplacement();
+  });
+
+  test("an unreadable user config fails closed", async () => {
+    const file = join(ctx.cwd, "config.json");
+    mkdirSync(file); // EISDIR, even when running with elevated permissions.
+    _userConfig = loadUserConfig(file);
+    await expectIdleOnBootAndReplacement();
+  });
+
+  test.each([undefined, "{}"])("missing user file or key (%j) defaults to relay without SDK mode", async (raw) => {
+    const file = join(ctx.cwd, "config.json");
+    if (raw !== undefined) writeFileSync(file, raw);
+    _userConfig = loadUserConfig(file);
+    harness.handler("session_start")({ type: "session_start" }, ctx);
+    await vi.waitFor(() => expect(_getState()).toBe("started"));
+    expect(_hasMeshNodeForTest()).toBe(true);
+    expectNoSetup();
+  });
+
+  test.each(["print", "rpc", "json", "interactive", "unknown"])("SDK mode %s skips global defaults", async (mode) => {
+    ctx.mode = mode;
+    await expectIdleOnBootAndReplacement();
+  });
+
+  test.each(["-p", "--print", "--mode rpc", "--mode=rpc", "--mode json", "--mode=json"])(
+    "without SDK mode, %s skips global defaults", async (flags) => {
+      process.argv.push(...flags.split(" "));
+      await expectIdleOnBootAndReplacement();
+    },
+  );
+
+  test.each(["PI_SUBAGENT_CHILD", "PI_SUBAGENT_RUN_ID", "PI_SUBAGENT_CHILD_AGENT"])(
+    "%s alone skips global defaults", async (key) => {
+      ctx.mode = "tui";
+      vi.stubEnv(key, "1");
+      await expectIdleOnBootAndReplacement();
+    },
+  );
+
+  test("an unconfigured daemon stays idle", async () => {
+    vi.stubEnv("REMOTE_PI_DAEMON", "1");
+    vi.spyOn(process, "cwd").mockReturnValue(ctx.cwd);
+    await expectIdleOnBootAndReplacement();
+  });
+
+  test("daemon background starts preserve the rejection for a supervisor restart", async () => {
+    vi.stubEnv("REMOTE_PI_DAEMON", "1");
+    const failure = new Error("storage unavailable");
+    // Observe the rejection here instead of letting it terminate the test runner.
+    await expect(indexModule._guardBackgroundStartForTest(Promise.reject(failure))).rejects.toBe(failure);
+  });
+
+  test("an automatic root rejection reports a safe error instead of escaping", async () => {
+    const { resolveRelayUrl } = await import("./config.js");
+    vi.mocked(resolveRelayUrl).mockImplementationOnce(() => { throw new Error("private config detail"); });
+    harness.handler("session_start")({ type: "session_start" }, ctx);
+    await vi.waitFor(() => expect(ctx.ui.notify).toHaveBeenCalledWith(
+      "[remote-pi] Auto-connect failed. Run /remote-pi to retry.", "error",
+    ));
+    expect(JSON.stringify(ctx.ui.notify.mock.calls)).not.toContain("private config detail");
+    expect(relayInstances).toHaveLength(0);
+  });
+
+  test.each(["relay", "mesh"])("a keypair rejection on the background retry reports a safe relay start hint under %s", async (mode) => {
+    _userConfig = { auto_connect: mode };
+    const storage = await import("./pairing/storage.js");
+    const getKeypair = vi.mocked(storage.getOrCreateEd25519Keypair).mockClear();
+    _defaultConnectImpl = async () => { throw new Error("ECONNREFUSED"); };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      harness.handler("session_start")({ type: "session_start" }, ctx);
+      if (mode === "mesh") {
+        await vi.waitFor(() => expect(ctx.ui.notify).toHaveBeenCalledWith(
+          expect.stringContaining("Local mesh: connected"), "info",
+        ));
+        await root("relay start", ctx);
+      }
+      await vi.waitFor(() => expect(ctx.ui.notify).toHaveBeenCalledWith(
+        expect.stringContaining("retrying in the background"), "error",
+      ));
+      expect(getKeypair).toHaveBeenCalledTimes(1);
+      getKeypair.mockRejectedValueOnce(new Error("private storage detail"));
+      ctx.ui.notify.mockClear();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(getKeypair).toHaveBeenCalledTimes(2);
+      expect(relayInstances).toHaveLength(1);
+      expect(_getState()).toBe("idle");
+      expect(ctx.ui.notify.mock.calls).toEqual([
+        ["[remote-pi] Relay start failed. Run /remote-pi relay start to retry.", "error"],
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a stopped automatic root cannot report its late rejection", async () => {
+    const gate = deferred<never>();
+    const lock = vi.spyOn(await import("./session/cwd_lock.js"), "acquireCwdLock").mockReturnValueOnce(gate.promise);
+    harness.handler("session_start")({ type: "session_start" }, ctx);
+    await vi.waitFor(() => expect(lock).toHaveBeenCalled());
+    await root("stop", ctx);
+    ctx.ui.notify.mockClear();
+    gate.reject(new Error("stale"));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(ctx.ui.notify).not.toHaveBeenCalled();
+  });
+
+  test("an eligible local replacement rejoins once and stays stopped on rebind", async () => {
+    saveLocalConfig(ctx.cwd, { agent_name: "Local", auto_start_relay: false });
+    await expectIdleOnStart();
+    await harness.handler("session_shutdown")({ type: "session_shutdown", reason: "resume" });
+    saveLocalConfig(ctx.cwd, { auto_start_relay: true });
+    harness.handler("session_start")({ type: "session_start" }, ctx);
+    await vi.waitFor(() => expect(ctx.ui.notify.mock.calls.filter(
+      ([text]) => text.includes("Local mesh: connected"),
+    )).toHaveLength(1));
+    expect(_getState()).toBe("started");
+    await root("stop", ctx);
+    const { MeshNode } = await import("./session/mesh_node.js");
+    const connect = vi.spyOn(MeshNode.prototype, "connect");
+    harness.handler("session_start")({ type: "session_start" }, ctx);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(connect).not.toHaveBeenCalled();
+    expect(_hasMeshNodeForTest()).toBe(false);
+    expect(_getState()).toBe("idle");
+    expect(relayInstances).toHaveLength(1);
+  });
+
+  test("local-only config overrides global relay on boot and bare command", async () => {
+    _userConfig = { auto_connect: "relay" };
+    saveLocalConfig(ctx.cwd, { agent_name: "Local", auto_start_relay: false });
+    await expectIdleOnStart();
+    await root("", ctx);
+    expect(_getLockedNameForTest()).toBe("Local");
+    expect(_hasMeshNodeForTest()).toBe(true);
+    expect(relayInstances).toHaveLength(0);
+  });
+
+  test.each(["print", "rpc", "json"])("inline config still auto-starts in %s mode", async (mode) => {
+    ctx.mode = mode;
+    _userConfig = { auto_connect: "off" };
+    vi.stubEnv("REMOTE_PI_DIRECT_CONFIG", JSON.stringify({ agent_name: "Inline" }));
+    process.argv.push("--mode", mode);
+    harness.handler("session_start")({ type: "session_start" }, ctx);
+    await vi.waitFor(() => expect(_getState()).toBe("started"));
+    expect(_getLockedNameForTest()).toBe("Inline");
+    expectNoSetup();
+  });
+
+  test.each(["mesh", "relay"])("bare command uses %s defaults until explicitly renamed", async (mode) => {
+    _userConfig = { auto_connect: mode };
+    await root("", ctx);
+    expect(_hasMeshNodeForTest()).toBe(true);
+    expect(_getLockedNameForTest()).toBe(basename(ctx.cwd));
+    expect(_getState()).toBe(mode === "relay" ? "started" : "idle");
+    expectNoSetup();
+    await root("rename Custom", ctx);
+    expect(loadLocalConfig(ctx.cwd).agent_name).toBe("Custom");
+    expect(loadLocalConfig(ctx.cwd).auto_start_relay).toBe(mode === "relay");
+    expect(_getLockedNameForTest()).toBe("Custom");
+  });
+
+  test("rename keeps the local relay default when auto-connect is off", async () => {
+    _userConfig = { auto_connect: "off" };
+    await root("rename Custom", ctx);
+    expect(loadLocalConfig(ctx.cwd)).toEqual({ agent_name: "Custom", auto_start_relay: true });
+  });
+
+  test.each(["pair", "revoke missing"])("%s suggests an explicit relay start if bootstrap fails", async (command) => {
+    _userConfig = { auto_connect: "mesh" };
+    _defaultConnectImpl = async () => { throw new MockRoomAlreadyOpenError("busy"); };
+    await root(command, ctx);
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("Run /remote-pi relay start"), "warning");
+  });
+
+  test.each(["mesh", "relay"])("pair and revoke explicitly start the relay with %s", async (mode) => {
+    _userConfig = { auto_connect: mode };
+    await root("pair", ctx);
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("QR ready"), "info");
+    expect(_getState()).toBe("started");
+    expect(_hasMeshNodeForTest()).toBe(true);
+    await root("stop", ctx);
+    _knownPeers.push({ name: "Phone", remote_epk: OWNER_STANDARD_FIXTURE, paired_at: "now" });
+    await root(`revoke ${OWNER_STANDARD_FIXTURE.slice(0, 8)}`, ctx);
+    expect(_removedPeers).toEqual([OWNER_STANDARD_FIXTURE]);
+    expect(_getState()).toBe("started");
+    expect(_hasMeshNodeForTest()).toBe(true);
+    expectNoSetup();
+  });
+
+  test("failed setup does not suggest applying the global relay default", async () => {
+    writeFileSync(join(ctx.cwd, ".pi"), "not a directory");
+    ctx.ui.input.mockResolvedValue("Custom");
+    ctx.ui.select.mockResolvedValueOnce("No").mockResolvedValueOnce("Yes");
+    await root("setup", ctx);
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("not saved or applied"), "error");
+    const notices = ctx.ui.notify.mock.calls.map(([text]) => text).join("\n");
+    expect(notices).not.toContain("Config updated");
+    expect(notices).not.toContain("Run /remote-pi to apply");
+    expect(relayInstances).toHaveLength(0);
+  });
+
+  test("setup detects a masked relay preference and only suggests stopping the running relay", async () => {
+    vi.stubEnv("REMOTE_PI_DIRECT_CONFIG", JSON.stringify({ agent_name: "Custom", auto_start_relay: true }));
+    await root("relay start", ctx);
+    ctx.ui.input.mockResolvedValue("Custom");
+    ctx.ui.select.mockResolvedValueOnce("No").mockResolvedValueOnce("Yes");
+    await root("setup", ctx);
+    expect(ctx.ui.notify).toHaveBeenCalledWith(
+      "[remote-pi] Configuration was not saved or applied. If a relay is running or connecting, run /remote-pi relay stop first.",
+      "error",
+    );
+  });
+
+  test("setup explains how to stop a pending initial relay retry", async () => {
+    _defaultConnectImpl = async () => { throw new Error("ECONNREFUSED"); };
+    await root("relay start", ctx);
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("retrying in the background"), "error");
+    expect(_getState()).toBe("idle");
+    ctx.ui.input.mockResolvedValue("Custom");
+    ctx.ui.select.mockResolvedValueOnce("No").mockResolvedValueOnce("Yes");
+    await root("setup", ctx);
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("/remote-pi relay stop"), "info");
+  });
+
+  test("explicit setup saves local preferences and explains how to stop an auto-started relay", async () => {
+    harness.handler("session_start")({ type: "session_start" }, ctx);
+    await vi.waitFor(() => expect(_getState()).toBe("started"));
+    ctx.ui.input.mockResolvedValue("Custom");
+    ctx.ui.select.mockResolvedValueOnce("No").mockResolvedValueOnce("Yes");
+    await root("setup", ctx);
+    expect(ctx.ui.input).toHaveBeenCalled();
+    expect(loadLocalConfig(ctx.cwd)).toEqual({ agent_name: "Custom", auto_start_relay: false });
+    expect(_getState()).toBe("started");
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("/remote-pi relay stop"), "info");
   });
 });
 

@@ -123,6 +123,9 @@ import { createInterface } from "node:readline";
 import { spawnSync } from "node:child_process";
 import { hostname, tmpdir } from "node:os";
 import {
+  type AutoConnect,
+  effectiveAutoConnect,
+  loadConfig,
   kDefaultRelayUrl,
   resolveRelayUrl,
   saveConfig,
@@ -262,11 +265,7 @@ let _meshJoinGeneration = 0;
 // relay/mesh generations below permanently distinguish the old candidates from
 // that replacement lifecycle even after `_disposed` becomes false again.
 let _disposed = false;
-// True once the auto-init has run on the first session_start for this
-// process. Prevents re-running on session replacements (those re-init via
-// the _disposed re-arm path above). The session_start handler below auto-starts
-// remote-pi for ANY session whose local config has auto_start_relay (default
-// true) — interactive AND daemon — instead of only REMOTE_PI_DAEMON=1.
+// Fresh auto-init runs once; a reused instance rejoins via the _disposed path.
 let _autoInited = false;
 
 function _isPiSubagentChildProcess(): boolean {
@@ -274,6 +273,37 @@ function _isPiSubagentChildProcess(): boolean {
     process.env["PI_SUBAGENT_CHILD"] === "1"
     || Boolean(process.env["PI_SUBAGENT_RUN_ID"] || process.env["PI_SUBAGENT_CHILD_AGENT"])
   );
+}
+
+type ConnectionTrigger = "startup" | "replacement" | "command";
+type RootContext = Pick<ExtensionContext, "ui" | "cwd" | "mode">;
+
+function _isInteractiveSession(mode: ExtensionContext["mode"] | undefined): boolean {
+  // Pi can select print mode for piped input/output even without a CLI flag.
+  if (mode !== undefined) return mode === "tui";
+  return !process.argv.some((arg, i, args) =>
+    arg === "-p" || arg === "--print" || arg === "--mode=rpc" || arg === "--mode=json" ||
+    (arg === "--mode" && (args[i + 1] === "rpc" || args[i + 1] === "json"))
+  );
+}
+
+/** Local config (including REMOTE_PI_DIRECT_CONFIG) always owns the directory. */
+function _connectionMode(
+  cwd: string,
+  trigger: ConnectionTrigger = "command",
+  mode?: ExtensionContext["mode"],
+): AutoConnect {
+  if (localConfigExists(cwd)) {
+    // Keep the original local startup exclusions (#44) and mesh-only restores (#236).
+    if (trigger === "startup" && (
+      _isPiSubagentChildProcess() || process.argv.includes("-p") || process.argv.includes("--print")
+    )) return "off";
+    if (effectiveAutoStartRelay(loadLocalConfig(cwd))) return "relay";
+    return trigger === "startup" ? "off" : "mesh";
+  }
+  if (process.env["REMOTE_PI_DAEMON"] === "1") return "off";
+  if (trigger !== "command" && (_isPiSubagentChildProcess() || !_isInteractiveSession(mode))) return "off";
+  return effectiveAutoConnect(loadConfig());
 }
 
 // Cached state of global pairings (`peers.json`). Pairing is per-machine, so a
@@ -1247,13 +1277,27 @@ let _rootLifecycleGeneration = 0;
 // Separate Pi processes still keep the existing #N behavior via the cwd lock.
 let _cmdRootInFlight: Promise<void> | null = null;
 
-type RootRestartAuthority = Readonly<{
-  rootLifecycleGeneration: number;
-}>;
-
 function _isCurrentRootLifecycle(generation: number): boolean {
   return !_disposed && generation === _rootLifecycleGeneration;
 }
+
+function _guardBackgroundStart(start: Promise<void>, target: "root" | "relay" = "root"): Promise<void> {
+  // Leave daemon rejections unhandled so the supervisor restarts the process.
+  if (process.env["REMOTE_PI_DAEMON"] === "1") return start;
+  const generation = _rootLifecycleGeneration;
+  return start.catch(() => {
+    if (_isCurrentRootLifecycle(generation)) {
+      _safeNotify(
+        target === "relay"
+          ? "[remote-pi] Relay start failed. Run /remote-pi relay start to retry."
+          : "[remote-pi] Auto-connect failed. Run /remote-pi to retry.",
+        "error",
+      );
+    }
+  });
+}
+
+export { _guardBackgroundStart as _guardBackgroundStartForTest };
 
 /** Test-only: exposes pending reconnect timer state. */
 export function _hasPendingReconnect(): boolean {
@@ -1344,7 +1388,7 @@ function _detachPeerChannel(appPeerId: string): void {
  *      carry a `#N` suffix from a name collision. Matches what other
  *      agents see, so the mobile UI shows the exact same string.
  *   2. `agent_name` from `<cwd>/.pi/remote-pi/config.json` — set by the
- *      wizard on first run; this is "the name the user configured".
+ *      wizard or an explicit rename.
  *   3. `defaultAgentName(cwd)` (parent/folder) — fallback when no config
  *      exists yet and the mesh hasn't been joined.
  *
@@ -1677,7 +1721,7 @@ function _scheduleInitialConnectRetry(
       _initialConnectRetryTimer = null;
       if (lifecycleGeneration !== _relayLifecycleGeneration) return; // stopped/replaced
       if (_disposed || _state !== "idle" || _relay !== null) return;
-      void _cmdStart(ctx);
+      void _guardBackgroundStart(_cmdStart(ctx), "relay");
     }, delay),
   };
   _initialConnectRetryTimer = timer;
@@ -1896,7 +1940,8 @@ function _configuredName(cwd: string): string {
 }
 
 function _persistName(cwd: string, requestedName: string): void {
-  if (!saveLocalConfig(cwd, { agent_name: requestedName }) ||
+  const meshOnly = !localConfigExists(cwd) && _connectionMode(cwd) === "mesh";
+  if (!saveLocalConfig(cwd, { agent_name: requestedName, ...(meshOnly && { auto_start_relay: false }) }) ||
       loadLocalConfig(cwd).agent_name !== requestedName) {
     throw new Error("could not persist the requested agent name");
   }
@@ -2792,71 +2837,24 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
     }
     _captureMeshDrainContext(ctx);
     _scheduleMeshMessageDrain();
-    // Rearm a reused-but-disposed instance. The session_shutdown teardown (below)
-    // sets _disposed=true assuming the host re-evaluates THIS module fresh for the
-    // replacement session, yielding a new instance with _disposed=false. Some hosts
-    // instead REUSE the same module instance across ctx.newSession(). Rearm that
-    // instance, but retain the shutdown generations as replacement authority:
-    // `_cmdRoot` waits for any canceled outgoing root to drain, then starts exactly
-    // one fresh lifecycle only if no later stop/shutdown superseded this session.
-    // No-op when a fresh instance IS created and at first boot.
-    if (_disposed) {
-      _disposed = false;
-      const restartAuthority: RootRestartAuthority = {
-        rootLifecycleGeneration: _rootLifecycleGeneration,
-      };
-      // Match fresh boot: session replacement must not open first-run setup
-      // in an unconfigured cwd. Keep local-only configs eligible for rejoin;
-      // auto_start_relay gates only the relay, not this mesh restore (#236).
-      if (localConfigExists("cwd" in ctx ? ctx.cwd : process.cwd())) {
-        void _cmdRoot(ctx, restartAuthority);
-      }
-    }
-    // Auto-start remote-pi on a fresh boot when the cwd's local config has
-    // auto_start_relay enabled (default true). Covers BOTH interactive
-    // sessions (previously required typing /remote-pi each session) AND
-    // headless daemons. We init here — on session_start — NOT via a
-    // factory-return setTimeout(0): the SDK only calls bindCore() (which
-    // replaces the throwing action-method stubs like pi.sendMessage) right
-    // before emitting session_start, so a setTimeout(0) from the factory
-    // raced it and crashed with "Extension runtime not initialized" inside
-    // _emitRelayState -> sendMessage. session_start fires strictly AFTER
-    // bindCore (agent-session bindExtensions), so pi.sendMessage is a real
-    // function here. Guarded by _autoInited so session replacements re-init
-    // only via the _disposed path above. Daemon mode has no interactive UI →
-    // use the headless ctx; interactive sessions use the real session_start
-    // ctx (has ui.notify + dialogs for the first-run wizard).
-    if (!_autoInited) {
-      // Daemon: always init (supervisor sets REMOTE_PI_DIRECT_CONFIG so a config
-      // is present at process.cwd()). Interactive: only init when the
-      // session_start ctx announces its cwd AND a local config already exists
-      // there — never auto-pop the first-run wizard on session_start (a new dir
-      // with no config stays idle until the user runs /remote-pi once). The
-      // cwd guard also keeps tests with a minimal ctx (no cwd) from triggering
-      // the wizard path.
-      const isDaemon = process.env["REMOTE_PI_DAEMON"] === "1";
-      // One-shot / non-interactive Pi (`pi -p` / `pi --print`) is documented as
-      // "process the prompt and exit". Auto-starting the relay there opens a WS
-      // that is never `.unref()`'d, so the idle Node event loop never drains and
-      // the process hangs forever after printing its answer (issue #44). Daemon
-      // mode (REMOTE_PI_DAEMON=1) and normal interactive sessions never pass
-      // `-p`/`--print`, so they still auto-start the relay exactly as before.
-      const isPrintMode =
-        process.argv.includes("-p") || process.argv.includes("--print");
-      const cwd = isDaemon ? process.cwd() : "cwd" in ctx ? ctx.cwd : undefined;
-      if (
-        !isPrintMode
-        && !_isPiSubagentChildProcess()
-        && cwd
-        && localConfigExists(cwd)
-        && effectiveAutoStartRelay(loadLocalConfig(cwd))
-      ) {
-        _autoInited = true;
-        const initCtx = isDaemon
-          ? ({ ui: _headlessUi(), cwd: process.cwd() } as Pick<ExtensionContext, "ui" | "cwd">)
-          : ctx;
-        void _cmdRoot(initCtx);
-      }
+    // Only start after the SDK's bindCore() has made pi.sendMessage usable.
+    // Hosts that reuse this instance after session_shutdown need a fresh root
+    // even if the outgoing session already initialized. Retain the shutdown
+    // generation so a later stop/shutdown can still cancel the queued rejoin.
+    const replacement = _disposed;
+    _disposed = false;
+    const isDaemon = process.env["REMOTE_PI_DAEMON"] === "1";
+    const cwd = isDaemon ? process.cwd() : ctx.cwd;
+    // An eligible replacement consumes the one-shot startup too. A mesh-only
+    // local restore does not, so a later eligible startup can still run.
+    const eligible = !!cwd && _connectionMode(cwd, "startup", ctx.mode) !== "off";
+    const startOnce = eligible && !_autoInited;
+    if (eligible) _autoInited = true;
+    if (replacement && ctx.cwd && _connectionMode(ctx.cwd, "replacement", ctx.mode) !== "off") {
+      void _guardBackgroundStart(_cmdRoot(ctx, "replacement"));
+    } else if (startOnce) {
+      const initCtx = isDaemon ? { ui: _headlessUi(), cwd, mode: ctx.mode } as RootContext : ctx;
+      void _guardBackgroundStart(_cmdRoot(initCtx, "startup"));
     }
   });
 
@@ -2956,7 +2954,7 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
   // (`/remote-pi`) and exposes only the actions that have distinct user
   // intent: setup, status, stop, pair, devices, revoke, set-relay.
   pi.registerCommand("remote-pi", {
-    description: "Connect (join local mesh + start relay), or run setup on first use",
+    description: "Connect using local or global settings; use /remote-pi setup to configure this directory",
     getArgumentCompletions: async (prefix) => {
       if (prefix.startsWith("revoke ") || prefix === "revoke") {
         const shortPrefix = prefix === "revoke" ? "" : prefix.slice("revoke ".length);
@@ -3087,9 +3085,7 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
   // SDK calls bindCore(). The original setTimeout(0) here fired before bindCore
   // replaced the throwing action-method stubs, so the first pi.sendMessage in
   // _emitRelayState crashed the headless pi process with "Extension runtime not
-  // initialized" in a 5s supervisor crash-loop. The session_start handler now
-  // auto-starts for ANY session with auto_start_relay (default true), so new
-  // interactive pi sessions are on remote automatically — no /remote-pi needed.
+  // initialized" in a 5s supervisor crash-loop.
 };
 
 export default extension;
@@ -3118,7 +3114,7 @@ function _cmdStatus(ctx: Pick<ExtensionContext, "ui">): void {
   // Relay line — paired state is derived from _activePeers.size now.
   let relayLine: string;
   if (_state === "idle") {
-    relayLine = `⚪ Relay: off (${relayUrl}) — run /remote-pi to start`;
+    relayLine = `⚪ Relay: off (${relayUrl}) — run /remote-pi relay start`;
   } else if (_activePeers.size > 0) {
     const count = _activePeers.size;
     const shortids = [..._activePeers.keys()].map((peerId) => peerId.slice(0, 8)).join(", ");
@@ -3160,19 +3156,17 @@ async function _cmdPeers(ctx: Pick<ExtensionContext, "ui">): Promise<void> {
 }
 
 /**
- * Root handler for `/remote-pi`. On first run (no local config) drops into
- * the wizard; on subsequent runs auto-joins the local mesh + starts the
- * relay (if opted in during setup), then prints the status.
+ * Join the mesh, optionally start the relay, then print status. Only a manual
+ * command with no local config and global auto-connect off opens the wizard.
  *
  * `/remote-pi` is intentionally the only command users need day-to-day:
  * idempotent connect + status display.
  */
 async function _cmdRoot(
-  ctx: Pick<ExtensionContext, "ui" | "cwd">,
-  restartAuthority?: RootRestartAuthority,
+  ctx: RootContext,
+  trigger: ConnectionTrigger = "command",
 ): Promise<void> {
-  const rootLifecycleGeneration = restartAuthority?.rootLifecycleGeneration
-    ?? _rootLifecycleGeneration;
+  const rootLifecycleGeneration = _rootLifecycleGeneration;
 
   if (_cmdRootInFlight) {
     try {
@@ -3182,14 +3176,14 @@ async function _cmdRoot(
       // outgoing error, while a current replacement suppresses that old-session
       // failure and falls through to start one fresh root below.
       if (!_isCurrentRootLifecycle(rootLifecycleGeneration)) return;
-      if (!restartAuthority) throw err;
+      if (trigger !== "replacement") throw err;
     }
     if (!_isCurrentRootLifecycle(rootLifecycleGeneration)) return;
   }
 
   if (!_isCurrentRootLifecycle(rootLifecycleGeneration)) return;
 
-  const run = _serializeNameOperation(() => _cmdRootInner(ctx, rootLifecycleGeneration));
+  const run = _serializeNameOperation(() => _cmdRootInner(ctx, rootLifecycleGeneration, trigger));
   _cmdRootInFlight = run;
   try {
     await run;
@@ -3199,8 +3193,9 @@ async function _cmdRoot(
 }
 
 async function _cmdRootInner(
-  ctx: Pick<ExtensionContext, "ui" | "cwd">,
+  ctx: RootContext,
   rootLifecycleGeneration: number,
+  trigger: ConnectionTrigger,
 ): Promise<void> {
   // A root retains its startup epoch through every pre-candidate await. This is
   // stronger than `_disposed`, which a same-module session_start intentionally
@@ -3210,7 +3205,9 @@ async function _cmdRootInner(
   const cwd = ctx.cwd;
   // Resolve wizard intent before locking; cancellation must not reserve the
   // default folder name or force a later join to use it.
-  if (!localConfigExists(cwd)) {
+  if (_connectionMode(cwd, trigger, ctx.mode) === "off") {
+    // Config may have changed while waiting for an outgoing root to drain.
+    if (trigger !== "command") return;
     const ui = ctx.ui as unknown as WizardUI;
     if (typeof ui.select !== "function") {
       _cmdStatus(ctx);
@@ -3235,7 +3232,7 @@ async function _cmdRootInner(
   const requestedName = _configuredName(cwd);
   if (!await _reconcileName(ctx, requestedName, rootLifecycleGeneration, false, true)) return;
   if (!_isCurrentRootLifecycle(rootLifecycleGeneration) || !_meshNode) return;
-  if (effectiveAutoStartRelay(loadLocalConfig(cwd)) && _state === "idle") await _cmdStart(ctx);
+  if (_state === "idle" && _connectionMode(cwd, trigger, ctx.mode) === "relay") await _cmdStart(ctx);
   if (!_isCurrentRootLifecycle(rootLifecycleGeneration) || !_meshNode) return;
   _cmdStatus(ctx);
 }
@@ -3261,17 +3258,24 @@ async function _cmdSetup(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<voi
     ctx.ui.notify("[remote-pi] Setup cancelled.", "info");
     return;
   }
-  saveLocalConfig(cwd, newConfig);
-  ctx.ui.notify(
-    "[remote-pi] Config updated. Run /remote-pi to apply now.",
-    "info",
-  );
+  const saved = saveLocalConfig(cwd, newConfig) ? loadLocalConfig(cwd) : null;
+  // Choosing no relay never stops one that is running or still connecting;
+  // say so unconditionally rather than guessing from connection state.
+  const relayStopHint = newConfig.auto_start_relay === false
+    ? " If a relay is running or connecting, run /remote-pi relay stop first."
+    : "";
+  if (!saved || saved.agent_name !== newConfig.agent_name ||
+      effectiveAutoStartRelay(saved) !== newConfig.auto_start_relay) {
+    ctx.ui.notify("[remote-pi] Configuration was not saved or applied." + relayStopHint, "error");
+    return;
+  }
+  ctx.ui.notify("[remote-pi] Config updated." + relayStopHint + " Run /remote-pi to apply now.", "info");
 }
 
 async function _cmdStart(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<void> {
   if (_activeNameResources !== null) {
     _resumeInitialConnectRetryAfterNameOperation(_relayLifecycleGeneration, ctx);
-    ctx.ui.notify("[remote-pi] Name change in progress. Run /remote-pi to retry.", "warning");
+    ctx.ui.notify("[remote-pi] Name change in progress. Run /remote-pi relay start to retry.", "warning");
     return;
   }
   if (_state !== "idle") {
@@ -3313,7 +3317,7 @@ async function _cmdStart(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<voi
       ctx.ui.notify(
         "[remote-pi] Could not read this machine's identity: the system " +
         "keychain is locked or access was denied. Unlock it (open the app / " +
-        "log in) and run /remote-pi again. Your pairing is NOT lost. " +
+        "log in) and run /remote-pi relay start. Your pairing is NOT lost. " +
         "(Set REMOTE_PI_ALLOW_FILE_IDENTITY=1 only for headless hosts.)",
         "error",
       );
@@ -3591,11 +3595,10 @@ async function _cmdPair(ctx: Pick<ExtensionContext, "ui" | "cwd">, args = ""): P
   // do the join + relay-start inline so the common "I just opened a
   // terminal and want to pair my phone" flow is a single command.
   //
-  // We don't run the first-time wizard here: pair is a focused operation
-  // and the wizard prompts are wrong UX in that flow. If there's no local
-  // config, the user truly needs to run `/remote-pi` first to configure.
+  // Pair and revoke explicitly request relay operations, so even "mesh"
+  // permits starting the relay here. Neither command runs the wizard.
   if (_state === "idle") {
-    if (!localConfigExists(cwd)) {
+    if (_connectionMode(cwd) === "off") {
       ctx.ui.notify(
         "[remote-pi] First-time setup needed. Run /remote-pi to configure, then /remote-pi pair.",
         "warning",
@@ -3614,7 +3617,7 @@ async function _cmdPair(ctx: Pick<ExtensionContext, "ui" | "cwd">, args = ""): P
   if (_state === "idle" || !_relay) {
     ctx.ui.notify(
       "[remote-pi] Pair requires the relay to be connected. " +
-      "Run /remote-pi to start it (or fix your relay URL via /remote-pi set-relay).",
+      "Run /remote-pi relay start (or fix your relay URL via /remote-pi set-relay).",
       "warning",
     );
     return;
@@ -3738,7 +3741,7 @@ async function _cmdRevoke(arg: string, ctx: Pick<ExtensionContext, "ui" | "cwd">
   // the mesh + relay when down, mirroring `_cmdPair`.
   const cwd = "cwd" in ctx ? (ctx as ExtensionCommandContext).cwd : "";
   if (_state === "idle") {
-    if (!localConfigExists(cwd)) {
+    if (_connectionMode(cwd) === "off") {
       ctx.ui.notify(
         "[remote-pi] First-time setup needed. Run /remote-pi to configure, then /remote-pi revoke.",
         "warning",
@@ -3754,7 +3757,7 @@ async function _cmdRevoke(arg: string, ctx: Pick<ExtensionContext, "ui" | "cwd">
   if (_state === "idle" || !_relay) {
     ctx.ui.notify(
       "[remote-pi] Revoke requires the relay to be connected. " +
-      "Run /remote-pi to start it (or fix your relay URL via /remote-pi set-relay).",
+      "Run /remote-pi relay start (or fix your relay URL via /remote-pi set-relay).",
       "warning",
     );
     return;

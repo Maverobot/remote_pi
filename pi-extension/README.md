@@ -10,8 +10,8 @@
 
 **Homepage:** <https://remote-pi.jacobmoura.work>
 
-`/remote-pi` is a single slash command that wires both at once. Run it; the
-first time it asks a couple of questions and you are done.
+Interactive Pi sessions connect automatically by default. Use `/remote-pi`
+to reconnect or `/remote-pi setup` to customize a directory.
 
 ## Protocol & Security
 
@@ -30,15 +30,20 @@ Install the extension (one-time):
 pi install npm:remote-pi
 ```
 
-Then in any Pi terminal:
+Open an interactive Pi terminal. In a directory without local configuration,
+Pi now joins the local mesh and connects to the relay automatically, even on
+existing installations. The default is `"auto_connect": "relay"`. No wizard
+opens and no project config is written.
 
-```text
-/remote-pi
+To opt out, add `"auto_connect": "off"` to `~/.pi/remote/config.json`, or
+use `"mesh"` to join without opening a relay connection from this session.
+If another agent leads the local broker and has its relay enabled, it can
+still advertise this session's working directory and agent name to other PCs.
+If the file doesn't exist, create it with, for example:
+
+```json
+{ "auto_connect": "off" }
 ```
-
-The first run shows a short interactive wizard (agent name, default session,
-whether to auto-start the relay). On every following run, `/remote-pi` joins
-the local agent session and starts the relay automatically — no extra typing.
 
 ### Interactive questions on mobile
 
@@ -211,38 +216,37 @@ It should print the effective relay URL and where it came from
 
 ## Using `/remote-pi`
 
-The bare command is the everyday entry point:
+A directory's `.pi/remote-pi/config.json` (or `REMOTE_PI_DIRECT_CONFIG`)
+always takes precedence over the per-user `auto_connect` setting. Without a
+local config, Pi uses the directory name as the agent name.
 
-```text
-/remote-pi
-```
+| Configuration | Fresh interactive session | Bare `/remote-pi` |
+|---|---|---|
+| No local config, `"relay"` (default) | Join mesh and start relay | Join mesh and start relay |
+| No local config, `"mesh"` | Join mesh only | Join mesh only |
+| No local config, `"off"` or invalid value | Stay idle | Run setup, save local config, then connect as chosen |
+| Local config, `auto_start_relay` true or absent | Join mesh and start relay | Join mesh and start relay |
+| Local config, `auto_start_relay` false | Stay idle | Join mesh only |
 
-Behavior depends on whether there's a local config for this directory:
+A missing user config file or missing `auto_connect` key defaults to `"relay"`.
+An unreadable or malformed file disables global auto-connect.
 
-| State | What happens |
-|---|---|
-| First run (no `.pi/remote-pi/config.json`) | Interactive wizard → saves config → joins agent session → starts relay (if you opted in) |
-| Returning user, auto-start enabled | Joins agent session + starts relay automatically, then prints status |
-| Returning user, auto-start disabled | Prints status only; join/relay must be run manually |
+Global auto-connect also applies when replacing a session. It skips
+pi-subagents children, print mode (`-p`, `--print`, or piped input or output),
+RPC and JSON modes, and daemons. To start the relay in `"mesh"` mode, run
+`/remote-pi relay start`. The `pair` and `revoke` commands also start it.
 
-The wizard asks three questions:
-
-1. **Agent name** — the presentation leaf name for this agent. Senders still
-   copy the complete opaque address returned by `list_peers`; they never build
-   an address from this name. Defaults to the directory name.
-2. **Default session** — the name of the agent-network room for this
-   directory. Multiple terminals in the same directory join the same session.
-3. **Auto-start relay (for mobile app access)?** — `Yes` if you want
-   `/remote-pi` to also connect to the relay so the mobile app can reach this
-   Pi. `No` for local-only use (agent network without mobile access).
-
-Re-run the wizard later with `/remote-pi setup`.
+Run `/remote-pi setup` at any time to choose a name and whether to use the
+relay, then confirm to save a local config. Choosing **No** does not stop
+an already running relay. Run `/remote-pi relay stop` to disconnect it.
+`/remote-pi rename <new>` also saves the name locally. In `"mesh"` mode, a
+new local config created by rename sets `auto_start_relay` to `false`.
 
 ---
 
 ## Pairing a mobile device
 
-Once the relay is up (`/remote-pi relay status` shows `started` or `paired`):
+To start the relay if needed and display a pairing code, run:
 
 ```text
 /remote-pi pair
@@ -445,7 +449,7 @@ rejects it.
 
 | Command | Description |
 |---|---|
-| `/remote-pi` | Connect (join local mesh + start relay), or run setup on first use |
+| `/remote-pi` | Connect according to local or per-user settings, or run setup if unconfigured and auto-connect is off |
 | `/remote-pi setup` | Run the setup wizard and update local config |
 | `/remote-pi status` | Show local mesh + relay status |
 | `/remote-pi stop` | Stop everything for **this** terminal (mesh + relay) |
@@ -559,7 +563,7 @@ For each agent you want to keep alive 24/7:
 ```bash
 # 1. Configure the agent interactively first (one time).
 cd ~/Movies
-pi                                 # /remote-pi → setup wizard, /remote-pi pair, etc
+pi                                 # /remote-pi setup, /remote-pi pair, etc
 
 # 2. Promote to a daemon. The id is derived from the cwd
 #    (sha256(realpath)[:8]), stable across machines.
@@ -627,11 +631,19 @@ with a `[<cwd>]` prefix, so a single log stream shows every agent.
 
 | Path | Scope | What's in it |
 |---|---|---|
-| `<cwd>/.pi/remote-pi/config.json` | Per-directory | `agent_name`, `session_name`, `auto_start_relay` |
-| `~/.pi/remote/config.json` | Per-user | `relay` URL |
+| `<cwd>/.pi/remote-pi/config.json` | Per-directory | `agent_name`, `auto_start_relay` |
+| `~/.pi/remote/config.json` | Per-user | `relay` URL, `auto_connect` (`"relay"` by default, `"mesh"`, or `"off"`) |
 | `~/.pi/remote/peers.json` | Per-machine | Paired mobile devices |
 | `~/.pi/remote/sessions/<name>/` | Per-session | Broker socket + `audit.jsonl` |
 | `~/.pi/remote/skills/agent-network/SKILL.md` | Per-user | Agent skill the LLM reads |
+
+Two limitations apply to `~/.pi/remote/config.json`:
+
+- Pi reads `auto_connect` and the relay URL separately. If the file becomes
+  corrupt during startup, that session can still connect to the relay and
+  may use the default relay URL.
+- An invalid UTF-8 byte in the `auto_connect` key makes the key unrecognizable.
+  Pi treats it as missing and uses the default (`"relay"`).
 
 Override the relay for a single run without persisting:
 

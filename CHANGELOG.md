@@ -156,6 +156,16 @@ and 27 (see [`plan/`](plan/) directory for design history).
 
 ### Changed
 
+#### Global auto-connect (pi-extension)
+- Interactive Pi sessions now join the local mesh and start the relay by
+  default in directories without local configuration, including on existing
+  installations. Set `"auto_connect": "off"` in `~/.pi/remote/config.json`
+  to opt out or `"mesh"` to join without opening a relay connection from this
+  session. Another relay-enabled agent leading the local broker can still
+  advertise this session's working directory and name to other PCs. Local
+  configuration still wins. Choosing **No** in `/remote-pi setup` does not
+  stop a running relay; use `/remote-pi relay stop` to disconnect it.
+
 #### Relay control-frame deduplication
 - `peer_online` now fires **only on real offline→online transitions**, not
   on every `register` call. Re-registers from peers that already had a live
