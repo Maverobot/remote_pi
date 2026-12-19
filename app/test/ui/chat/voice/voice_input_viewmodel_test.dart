@@ -13,6 +13,15 @@ class _FakeSpeechService implements SpeechService {
   SpeechAvailability availability = const SpeechReady('en_US');
   String transcript = 'hello world';
 
+  /// When set, `stop()` throws a [SpeechRecognitionFailure] with this code.
+  String? failureCode;
+
+  /// When set, `stop()` throws this (an unexpected, untyped failure).
+  Object? stopError;
+
+  /// When set, `stop()` blocks on this — mimics waiting for the final result.
+  Completer<void>? stopGate;
+
   final StreamController<double> _level = StreamController<double>.broadcast();
   int startCalls = 0;
   int stopCalls = 0;
@@ -40,6 +49,11 @@ class _FakeSpeechService implements SpeechService {
   @override
   Future<String> stop() async {
     stopCalls++;
+    if (stopGate != null) await stopGate!.future;
+    final code = failureCode;
+    if (code != null) throw SpeechRecognitionFailure(code);
+    final error = stopError;
+    if (error != null) throw error;
     return transcript;
   }
 
@@ -147,6 +161,78 @@ void main() {
       expect(svc.stopCalls, 0);
       expect(got, isEmpty);
       await sub.cancel();
+      vm.dispose();
+    });
+
+    test('recognizer failure → idle, failure code, no transcript', () async {
+      final svc = _FakeSpeechService()
+        ..failureCode = 'error_language_unavailable';
+      final vm = VoiceInputViewModel(svc);
+      final transcripts = <String>[];
+      final failures = <String>[];
+      vm.transcripts.listen(transcripts.add);
+      vm.failures.listen(failures.add);
+
+      await vm.startRecording();
+      expect(await vm.stopAndTranscribe(), isEmpty);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(vm.state, const VoiceIdle());
+      expect(failures, ['error_language_unavailable']);
+      expect(transcripts, isEmpty);
+      vm.dispose();
+    });
+
+    test(
+      'disposed while waiting for the final result → no late emit',
+      () async {
+        final svc = _FakeSpeechService()..stopGate = Completer<void>();
+        final vm = VoiceInputViewModel(svc);
+        final transcripts = <String>[];
+        vm.transcripts.listen(transcripts.add);
+
+        await vm.startRecording();
+        final pending = vm.stopAndTranscribe();
+        expect(vm.state, const VoiceTranscribing());
+        vm.dispose();
+        svc.stopGate!.complete();
+
+        expect(await pending, isEmpty);
+        expect(transcripts, isEmpty);
+      },
+    );
+
+    test('an unexpected stop error still returns to idle', () async {
+      final svc = _FakeSpeechService()..stopError = StateError('boom');
+      final vm = VoiceInputViewModel(svc);
+      final failures = <String>[];
+      vm.failures.listen(failures.add);
+
+      await vm.startRecording();
+      expect(await vm.stopAndTranscribe(), isEmpty);
+      await Future<void>.delayed(Duration.zero);
+      expect(vm.state, const VoiceIdle());
+      expect(failures, ['error_unknown']);
+
+      // Not locked: a new hold starts recording again.
+      svc.stopError = null;
+      await vm.startRecording();
+      expect(vm.state, isA<VoiceRecording>());
+      vm.dispose();
+    });
+
+    test('a new hold while transcribing is ignored', () async {
+      final svc = _FakeSpeechService()..stopGate = Completer<void>();
+      final vm = VoiceInputViewModel(svc);
+      await vm.startRecording();
+      final pending = vm.stopAndTranscribe();
+
+      await vm.startRecording();
+      expect(svc.startCalls, 1);
+      expect(vm.state, const VoiceTranscribing());
+
+      svc.stopGate!.complete();
+      expect(await pending, 'hello world');
       vm.dispose();
     });
 

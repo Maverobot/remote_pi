@@ -55,6 +55,10 @@ class InputBar extends StatefulWidget {
   /// settings deep-link.
   final void Function(VoiceHint hint)? onVoiceHint;
 
+  /// A dictation ended with a recognizer error and no text; [code] is the
+  /// recognizer's error id (e.g. `error_language_unavailable`).
+  final void Function(String code)? onVoiceFailure;
+
   /// Plan/30 — image-attachment ViewModel (preview state + model vision).
   /// Null in tests / when attachments aren't wired.
   final AttachmentViewModel? attachment;
@@ -74,6 +78,7 @@ class InputBar extends StatefulWidget {
     this.onClearQueued,
     this.voice,
     this.onVoiceHint,
+    this.onVoiceFailure,
     this.attachment,
     this.onOpenAttach,
     this.disabled = false,
@@ -101,6 +106,7 @@ class _InputBarState extends State<InputBar> {
   // (the permission prompt ended the hold), the recording is discarded.
   bool _holding = false;
   StreamSubscription<String>? _transcriptSub;
+  StreamSubscription<String>? _failureSub;
 
   @override
   void initState() {
@@ -114,12 +120,19 @@ class _InputBarState extends State<InputBar> {
     super.didUpdateWidget(old);
     if (!identical(old.voice, widget.voice)) {
       _transcriptSub?.cancel();
+      _failureSub?.cancel();
       _subscribeTranscripts();
     }
   }
 
   void _subscribeTranscripts() {
     _transcriptSub = widget.voice?.transcripts.listen(_onTranscript);
+    _failureSub = widget.voice?.failures.listen(_onVoiceFailure);
+  }
+
+  void _onVoiceFailure(String code) {
+    if (!mounted) return;
+    widget.onVoiceFailure?.call(code);
   }
 
   void _onTranscript(String text) {
@@ -141,6 +154,7 @@ class _InputBarState extends State<InputBar> {
   @override
   void dispose() {
     _transcriptSub?.cancel();
+    _failureSub?.cancel();
     _controller.removeListener(_onTextChange);
     _controller.dispose();
     _focusNode.dispose();

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert' show jsonDecode;
 import 'dart:io' show Platform;
 import 'dart:ui' show PlatformDispatcher;
 
@@ -6,6 +7,8 @@ import 'package:app/domain/contracts/contracts.dart';
 import 'package:speech_to_text/speech_recognition_error.dart';
 import 'package:speech_to_text/speech_recognition_result.dart';
 import 'package:speech_to_text/speech_to_text.dart' as stt;
+import 'package:speech_to_text_platform_interface/speech_to_text_platform_interface.dart'
+    show SpeechToTextPlatform;
 
 /// Plan 29 — on-device speech-to-text, app-only.
 ///
@@ -26,9 +29,11 @@ import 'package:speech_to_text/speech_to_text.dart' as stt;
 ///
 /// So detection is best-effort: [init] resolves the locale from `locales()`
 /// membership (preferred → same-language → `en_US` → any English, decision
-/// #9), and the `onDevice: true` flag plus the runtime `onError` backstop
-/// guard the rare "listed but no local model" case (a permanent error there
-/// surfaces as an empty transcript → no-op, decision #12).
+/// #9), and the `onDevice: true` flag plus the runtime error backstop guard
+/// the "listed but no local model" case: such an error (e.g.
+/// `error_language_unavailable`) makes [stop] throw
+/// [SpeechRecognitionFailure] so the UI can say why. Only "nothing heard"
+/// errors stay a silent empty transcript (decision #12).
 abstract class SpeechService extends Service {
   /// Resolve permission + on-device availability + the locale to use.
   /// [preferredLocaleId] defaults to the platform locale when null.
@@ -42,7 +47,9 @@ abstract class SpeechService extends Service {
   Future<void> start({required String localeId, required Duration maxDuration});
 
   /// Stop capture and resolve with the accumulated transcript (trimmed;
-  /// empty string when nothing was recognized).
+  /// empty string when nothing was recognized). Throws
+  /// [SpeechRecognitionFailure] when the recognizer reported an error and no
+  /// text was recognized, so the UI can say why instead of silently no-oping.
   Future<String> stop();
 
   /// Abort capture and discard any accumulated transcript.
@@ -95,6 +102,17 @@ final class SpeechUnsupported extends SpeechAvailability {
   int get hashCode => (SpeechUnsupported).hashCode;
 }
 
+/// The recognizer failed and produced no text. [code] is the plugin's error
+/// id (e.g. `error_language_unavailable` when the on-device model for the
+/// locale isn't downloaded).
+final class SpeechRecognitionFailure implements Exception {
+  const SpeechRecognitionFailure(this.code);
+  final String code;
+
+  @override
+  String toString() => 'SpeechRecognitionFailure($code)';
+}
+
 // ---------------------------------------------------------------------------
 // Production implementation
 // ---------------------------------------------------------------------------
@@ -104,18 +122,38 @@ final class SpeechUnsupported extends SpeechAvailability {
 /// The plugin is reached through the [SttPlugin] seam so the locale-resolution
 /// / cap / transcript-accumulation logic is unit-testable without a device.
 class SpeechToTextService implements SpeechService {
-  SpeechToTextService([SttPlugin? plugin, SoundLevelScale? levelScale])
-    : _plugin = plugin ?? SttPluginImpl(),
-      _levelScale = levelScale ?? SoundLevelScale.forPlatform();
+  SpeechToTextService([
+    SttPlugin? plugin,
+    SoundLevelScale? levelScale,
+    Duration finalResultTimeout = const Duration(seconds: 3),
+  ]) : _plugin = plugin ?? SttPluginImpl(),
+       _levelScale = levelScale ?? SoundLevelScale.forPlatform(),
+       _finalResultTimeout = finalResultTimeout;
 
   final SttPlugin _plugin;
   final SoundLevelScale _levelScale;
+
+  /// Upper bound on waiting for the recognizer to finish after [stop]. The
+  /// plugin itself promotes the last partial to final after 2 s, so 3 s only
+  /// trips when the recognizer never reports anything.
+  final Duration _finalResultTimeout;
+
+  /// Errors that just mean "nothing was heard" — these keep the silent
+  /// empty-transcript no-op (decision #12) instead of surfacing a failure.
+  static const _noSpeechErrors = {'error_no_match', 'error_speech_timeout'};
   final StreamController<double> _levelController =
       StreamController<double>.broadcast();
 
-  /// Latest recognized words (partial or final). Reset on each [start].
-  String _transcript = '';
   bool _initialized = false;
+
+  /// The capture in flight, from [start] until [stop]/[cancel] resolves.
+  ///
+  /// Known limitation: the plugin's callbacks carry no capture id and it
+  /// replaces them on each `listen()`. If the recognizer stays silent past
+  /// [_finalResultTimeout] and delivers later, while a newer capture is
+  /// recording or waiting for its own post-release result, that late result
+  /// or error lands in the newer capture (and can replace its text).
+  _CaptureSession? _session;
 
   @override
   Stream<double> get soundLevel => _levelController.stream;
@@ -144,15 +182,15 @@ class SpeechToTextService implements SpeechService {
     required String localeId,
     required Duration maxDuration,
   }) async {
-    _transcript = '';
+    final session = _CaptureSession();
+    _session = session;
     await _plugin.listen(
       localeId: localeId,
       listenFor: maxDuration,
-      onResult: (words, _) {
-        // Decision #6 — partial results are accumulated but never shown live;
-        // the latest text wins and only materializes on stop().
-        if (words.isNotEmpty) _transcript = words;
-      },
+      // Decision #6 — partial results are accumulated but never shown live;
+      // the latest text wins and only materializes on stop().
+      onResult: session.recordResult,
+      onError: session.recordError,
       onLevel: (level) {
         if (!_levelController.isClosed) {
           _levelController.add(_levelScale.normalize(level));
@@ -163,13 +201,44 @@ class SpeechToTextService implements SpeechService {
 
   @override
   Future<String> stop() async {
-    await _plugin.stop();
-    return _transcript.trim();
+    final session = _session;
+    try {
+      await _plugin.stop();
+    } catch (_) {
+      // Platform failure: end this capture cleanly so the composer can't stay
+      // stuck transcribing, and report it like any recognizer failure.
+      if (identical(_session, session)) _session = null;
+      session?.discard();
+      throw const SpeechRecognitionFailure('error_stop_failed');
+    }
+    if (session == null) return '';
+    // On Android `stop()` returns as soon as the stop request is posted; the
+    // final result arrives afterwards via the result callback. Reading the
+    // transcript right away dropped everything the recognizer hadn't already
+    // sent as a partial result. The plugin's `done`/`doneNoResult` status is
+    // NOT an end signal: Android emits it synchronously on stop, before the
+    // final result.
+    if (!session.end.isCompleted) {
+      await session.end.future.timeout(_finalResultTimeout, onTimeout: () {});
+    }
+    if (identical(_session, session)) _session = null;
+    // Use what was heard so far; later deliveries are ignored.
+    session.close();
+    final text = session.transcript.trim();
+    final error = session.error;
+    if (text.isEmpty && error != null && !_noSpeechErrors.contains(error)) {
+      throw SpeechRecognitionFailure(error);
+    }
+    return text;
   }
 
   @override
   Future<void> cancel() async {
-    _transcript = '';
+    final session = _session;
+    _session = null;
+    // Discard what was heard, ignore anything delivered later, and release a
+    // stop() still waiting on it.
+    session?.discard();
     await _plugin.cancel();
   }
 
@@ -217,7 +286,47 @@ class SpeechToTextService implements SpeechService {
         firstWhere((s) => s == 'en_US') ??
         firstWhere((s) => s.split('_').first == 'en');
   }
+}
 
+/// State of one capture, from [SpeechToTextService.start] to its end.
+class _CaptureSession {
+  /// Latest recognized words (partial or final).
+  String transcript = '';
+
+  /// First error the recognizer reported for this capture.
+  String? error;
+
+  /// Once closed, deliveries no longer change [transcript]/[error]; they
+  /// only complete [end].
+  bool _closed = false;
+
+  /// Completes on a final result, an error, or [discard].
+  final Completer<void> end = Completer<void>();
+
+  void recordResult(String words, bool isFinal) {
+    if (!_closed && words.isNotEmpty) transcript = words;
+    if (isFinal) _finish();
+  }
+
+  void recordError(String code) {
+    if (!_closed) error ??= code;
+    _finish();
+  }
+
+  /// Freeze the result: later deliveries only complete [end].
+  void close() => _closed = true;
+
+  /// Cancelled: drop everything heard and release any waiter.
+  void discard() {
+    transcript = '';
+    error = null;
+    _closed = true;
+    _finish();
+  }
+
+  void _finish() {
+    if (!end.isCompleted) end.complete();
+  }
 }
 
 /// Maps the plugin's raw `onSoundLevelChange` value to the `0..1` envelope the
@@ -266,6 +375,7 @@ class SoundLevelScale {
 
 typedef SttResultCallback = void Function(String words, bool isFinal);
 typedef SttLevelCallback = void Function(double level);
+typedef SttErrorCallback = void Function(String code);
 
 /// Thin seam over the `speech_to_text` plugin so [SpeechToTextService]'s logic
 /// can be exercised with a fake in unit tests (no platform channel / device).
@@ -280,12 +390,15 @@ abstract class SttPlugin {
   Future<List<String>> locales();
 
   /// Start an on-device listen session. [onResult] fires for partial + final
-  /// results; [onLevel] feeds the sound-level envelope.
+  /// results (including a final that arrives after [stop]); [onLevel] feeds
+  /// the sound-level envelope; [onError] reports the recognizer's error id,
+  /// including errors that arrive after [stop].
   Future<void> listen({
     required String localeId,
     required Duration listenFor,
     required SttResultCallback onResult,
     required SttLevelCallback onLevel,
+    required SttErrorCallback onError,
   });
 
   Future<void> stop();
@@ -300,13 +413,52 @@ class SttPluginImpl implements SttPlugin {
 
   final stt.SpeechToText _stt;
 
+  /// Error sink of the current listen session (see [_tapPlatformErrors]).
+  SttErrorCallback? _sessionOnError;
+
+  /// The plugin's own platform error handler, which [_platformErrorTap]
+  /// forwards to.
+  void Function(String errorJson)? _pluginOnError;
+  late final void Function(String errorJson) _platformErrorTap =
+      _onPlatformError;
+
   @override
-  Future<bool> initialize() => _stt.initialize(
-    // The error stream is consulted by the service only as a backstop for
-    // the "listed locale, no on-device model" case; swallow here so a
-    // transient error during init doesn't throw into the ViewModel.
-    onError: (SpeechRecognitionError _) {},
-  );
+  Future<bool> initialize() async {
+    final ok = await _stt.initialize(
+      // Swallow init-time errors so they don't throw into the ViewModel.
+      onError: (SpeechRecognitionError _) {},
+    );
+    _tapPlatformErrors();
+    return ok;
+  }
+
+  /// `SpeechToText` drops every error that arrives after a user `stop()`
+  /// (`if (isNotListening && _userEnded) return;`) before calling its
+  /// `errorListener`, yet on Android the recognizer reports failures such as
+  /// `error_language_unavailable` asynchronously, often after release. Tap
+  /// the platform channel in front of that filter so the service still sees
+  /// them; the plugin's own handler keeps running unchanged.
+  void _tapPlatformErrors() {
+    final platform = SpeechToTextPlatform.instance;
+    final current = platform.onError;
+    if (current == null || identical(current, _platformErrorTap)) return;
+    _pluginOnError = current;
+    platform.onError = _platformErrorTap;
+  }
+
+  void _onPlatformError(String errorJson) {
+    final sink = _sessionOnError;
+    if (sink != null) {
+      try {
+        final map = jsonDecode(errorJson) as Map<String, dynamic>;
+        final code = map['errorMsg'];
+        if (code is String && code.isNotEmpty) sink(code);
+      } catch (_) {
+        // Malformed payload: the plugin's handler below still sees it.
+      }
+    }
+    _pluginOnError?.call(errorJson);
+  }
 
   @override
   Future<bool> hasPermission() => _stt.hasPermission;
@@ -323,7 +475,9 @@ class SttPluginImpl implements SttPlugin {
     required Duration listenFor,
     required SttResultCallback onResult,
     required SttLevelCallback onLevel,
+    required SttErrorCallback onError,
   }) async {
+    _sessionOnError = onError;
     await _stt.listen(
       onResult: (SpeechRecognitionResult r) =>
           onResult(r.recognizedWords, r.finalResult),

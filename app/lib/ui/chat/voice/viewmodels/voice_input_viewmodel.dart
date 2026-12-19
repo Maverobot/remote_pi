@@ -35,6 +35,7 @@ class VoiceInputViewModel extends ViewModel<VoiceInputState> {
   Duration _elapsed = Duration.zero;
   double _level = 0;
   bool _starting = false;
+  bool _disposed = false;
 
   /// Finalized transcripts, delivered the same way whether the session ended
   /// by user release or by the 60s cap (decision #5). The composer listens
@@ -43,6 +44,13 @@ class VoiceInputViewModel extends ViewModel<VoiceInputState> {
   final StreamController<String> _transcripts =
       StreamController<String>.broadcast();
   Stream<String> get transcripts => _transcripts.stream;
+
+  /// Recognizer error ids for sessions that ended with no text (e.g.
+  /// `error_language_unavailable`). The composer shows them so a failed
+  /// dictation is not indistinguishable from silence.
+  final StreamController<String> _failures =
+      StreamController<String>.broadcast();
+  Stream<String> get failures => _failures.stream;
 
   /// Resolve permission + on-device locale, caching the outcome. Idempotent:
   /// once [SpeechReady] is reached it short-circuits. On failure the state is
@@ -65,9 +73,14 @@ class VoiceInputViewModel extends ViewModel<VoiceInputState> {
     return result;
   }
 
-  /// Begin a hold-to-talk session. No-op if already starting/recording.
+  /// Begin a hold-to-talk session. No-op if already starting, recording, or
+  /// transcribing.
   Future<void> startRecording() async {
-    if (_starting || state is VoiceRecording) return;
+    // A previous dictation may still be waiting for its final result; a new
+    // capture would share the recognizer and corrupt both.
+    if (_starting || state is VoiceRecording || state is VoiceTranscribing) {
+      return;
+    }
     _starting = true;
     try {
       final availability = await ensureInit();
@@ -109,7 +122,19 @@ class VoiceInputViewModel extends ViewModel<VoiceInputState> {
     if (state is! VoiceRecording) return '';
     _stopTimers();
     emit(const VoiceTranscribing());
-    final text = await _service.stop();
+    final String text;
+    try {
+      text = await _service.stop();
+    } catch (e) {
+      // stop() can wait seconds for the final result; the page may be gone.
+      if (_disposed) return '';
+      // Always leave transcribing: a new hold is rejected until idle.
+      emit(const VoiceIdle());
+      final code = e is SpeechRecognitionFailure ? e.code : 'error_unknown';
+      if (!_failures.isClosed) _failures.add(code);
+      return '';
+    }
+    if (_disposed) return '';
     emit(const VoiceIdle());
     if (!_transcripts.isClosed) _transcripts.add(text);
     return text;
@@ -132,6 +157,7 @@ class VoiceInputViewModel extends ViewModel<VoiceInputState> {
 
   @override
   void dispose() {
+    _disposed = true;
     _stopTimers();
     // Release the mic if we navigate away mid-recording. The service is an
     // app-lifecycle singleton, so we cancel the session but never dispose it.
@@ -140,6 +166,7 @@ class VoiceInputViewModel extends ViewModel<VoiceInputState> {
       _service.cancel();
     }
     _transcripts.close();
+    _failures.close();
     super.dispose();
   }
 }

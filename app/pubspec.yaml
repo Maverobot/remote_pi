@@ -59,6 +59,9 @@ dependencies:
   # and transcribes in-stream (no audio file is ever written); `onDevice`
   # forces local recognition so audio never leaves the device.
   speech_to_text: ^7.0.0
+  # Taps the platform error channel: `speech_to_text` drops recognizer
+  # errors that arrive after a user stop (see SttPluginImpl).
+  speech_to_text_platform_interface: ^2.4.0
 
   # Plan 29 — deep-link to the system app settings when the microphone /
   # speech permission was denied, so the user can re-enable it (#10).

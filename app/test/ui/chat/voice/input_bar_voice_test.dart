@@ -14,6 +14,7 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 class _FakeSpeechService implements SpeechService {
   SpeechAvailability availability = const SpeechReady('en_US');
   String transcript = 'hello from voice';
+  String? failureCode;
   final StreamController<double> _level = StreamController<double>.broadcast();
 
   /// When set, `init()` blocks on this until completed — mimics the OS
@@ -35,7 +36,12 @@ class _FakeSpeechService implements SpeechService {
     required Duration maxDuration,
   }) async {}
   @override
-  Future<String> stop() async => transcript;
+  Future<String> stop() async {
+    final code = failureCode;
+    if (code != null) throw SpeechRecognitionFailure(code);
+    return transcript;
+  }
+
   @override
   Future<void> cancel() async {}
   @override
@@ -46,11 +52,13 @@ void main() {
   late _FakeSpeechService svc;
   late VoiceInputViewModel vm;
   late List<VoiceHint> hints;
+  late List<String> failures;
 
   setUp(() {
     svc = _FakeSpeechService();
     vm = VoiceInputViewModel(svc, maxDuration: const Duration(seconds: 60));
     hints = [];
+    failures = [];
   });
 
   tearDown(() => vm.dispose());
@@ -61,7 +69,12 @@ void main() {
         home: Scaffold(
           body: Align(
             alignment: Alignment.bottomCenter,
-            child: InputBar(onSend: (_) {}, voice: vm, onVoiceHint: hints.add),
+            child: InputBar(
+              onSend: (_) {},
+              voice: vm,
+              onVoiceHint: hints.add,
+              onVoiceFailure: failures.add,
+            ),
           ),
         ),
       ),
@@ -103,6 +116,23 @@ void main() {
     expect(find.text('hello from voice'), findsOneWidget);
     // Field now has text → action button is the send affordance.
     expect(find.byIcon(LucideIcons.send600), findsOneWidget);
+  });
+
+  testWidgets('a recognizer failure is reported and the field stays empty', (
+    tester,
+  ) async {
+    svc.failureCode = 'error_language_unavailable';
+    await pumpBar(tester);
+    final gesture = await startHold(tester);
+
+    await gesture.up();
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.byKey(const Key('recording-strip')), findsNothing);
+    expect(failures, ['error_language_unavailable']);
+    expect(find.byIcon(LucideIcons.mic600), findsOneWidget);
   });
 
   testWidgets('slide-to-cancel discards — field stays empty, mic returns', (

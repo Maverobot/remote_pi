@@ -73,6 +73,12 @@ O loop do agente Pi é **text-in** (`AgentSession.send(text)`); o SDK não inger
     resultado (parcial/final) acumulado.
   - Ignoramos os resultados **parciais** visualmente (decisão #6); só o
     resultado final popula o campo.
+- **`speech_to_text_platform_interface`** (dependência transitiva do
+  `speech_to_text`, declarada direta na mesma versão do lock): o
+  `SttPluginImpl` intercepta o canal de erro da plataforma, porque o
+  `speech_to_text` descarta erros que chegam depois de um `stop()` do usuário.
+  No Android, falhas como `error_language_unavailable` chegam justamente aí;
+  o app mostra o código num snackbar em vez de um no-op silencioso.
 - **Sem `record`/arquivo**: o `speech_to_text` capta o mic e transcreve em
   fluxo — **nenhum arquivo de áudio é criado**. Coerente com #2/#7.
 

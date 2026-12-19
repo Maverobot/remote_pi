@@ -501,6 +501,7 @@ class _ChatPageState extends State<ChatPage> {
       // so a read() is enough here.
       voice: context.read<VoiceInputViewModel>(),
       onVoiceHint: (hint) => _handleVoiceHint(context, hint),
+      onVoiceFailure: (code) => _handleVoiceFailure(context, code),
       // Image attachments are captured and cleared atomically so the ordered
       // list rides along with the optional caption. InputBar owns vision,
       // picking, and ten-image cap gating.
@@ -607,6 +608,30 @@ class _ChatPageState extends State<ChatPage> {
           ),
         );
     }
+  }
+
+  /// A dictation produced no text because the recognizer failed. Shows the
+  /// error id so the cause is visible without device logs; a missing
+  /// on-device language model gets an actionable hint.
+  static void _handleVoiceFailure(BuildContext context, String code) {
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    final languageMissing =
+        code == 'error_language_unavailable' ||
+        code == 'error_language_not_supported';
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(
+          languageMissing
+              ? 'Offline speech recognition isn\'t available for this '
+                    'language. Download its offline speech pack in system '
+                    'settings. ($code)'
+              : 'Voice input failed ($code).',
+        ),
+        duration: const Duration(seconds: 6),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
   }
 
   static String _inferSessionName(List<ChatMessage> msgs) {

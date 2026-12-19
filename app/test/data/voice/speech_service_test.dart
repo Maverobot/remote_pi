@@ -1,6 +1,8 @@
 // Plan 29 — SpeechToTextService locale resolution + transcript / cancel /
 // level behavior, exercised through the SttPlugin seam (no device).
 
+import 'dart:async';
+
 import 'package:app/data/voice/speech_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -16,6 +18,16 @@ class _FakeSttPlugin implements SttPlugin {
 
   SttResultCallback? _onResult;
   SttLevelCallback? _onLevel;
+  SttErrorCallback? _onError;
+
+  /// Mimics Android: `stop()` resolves as soon as the stop request is posted
+  /// (the plugin's `doneNoResult` status is already out by then); the final
+  /// result or a recognizer error arrives afterwards — or nothing at all.
+  String? finalAfterStop;
+  String? errorAfterStop;
+
+  /// When true, `stop()` fails like a broken platform channel.
+  bool stopThrows = false;
 
   @override
   Future<bool> initialize() async => initializeResult;
@@ -32,15 +44,26 @@ class _FakeSttPlugin implements SttPlugin {
     required Duration listenFor,
     required SttResultCallback onResult,
     required SttLevelCallback onLevel,
+    required SttErrorCallback onError,
   }) async {
     listenedLocale = localeId;
     listenedFor = listenFor;
     _onResult = onResult;
     _onLevel = onLevel;
+    _onError = onError;
   }
 
   @override
-  Future<void> stop() async => stopCalls++;
+  Future<void> stop() async {
+    stopCalls++;
+    if (stopThrows) throw StateError('platform stop failed');
+    final words = finalAfterStop;
+    final error = errorAfterStop;
+    Timer.run(() {
+      if (words != null) _onResult?.call(words, true);
+      if (error != null) _onError?.call(error);
+    });
+  }
 
   @override
   Future<void> cancel() async => cancelCalls++;
@@ -49,6 +72,7 @@ class _FakeSttPlugin implements SttPlugin {
   void emitResult(String words, {bool isFinal = false}) =>
       _onResult?.call(words, isFinal);
   void emitLevel(double level) => _onLevel?.call(level);
+  void emitError(String code) => _onError?.call(code);
 }
 
 void main() {
@@ -140,7 +164,7 @@ void main() {
     });
 
     test('empty/silent capture resolves to empty string (#12)', () async {
-      final plugin = _FakeSttPlugin();
+      final plugin = _FakeSttPlugin()..errorAfterStop = 'error_no_match';
       final service = SpeechToTextService(plugin);
       await service.init(preferredLocaleId: 'en_US');
       await service.start(
@@ -151,9 +175,169 @@ void main() {
       expect(text, isEmpty);
     });
 
-    test('cancel discards the transcript and never returns text', () async {
+    test(
+      'waits for the final result that arrives after stop (Android)',
+      () async {
+        final plugin = _FakeSttPlugin()..finalAfterStop = 'late final words';
+        final service = SpeechToTextService(plugin);
+        await service.init(preferredLocaleId: 'en_US');
+        await service.start(
+          localeId: 'en_US',
+          maxDuration: const Duration(seconds: 60),
+        );
+        // No partial results while speaking — only the post-stop final.
+        expect(await service.stop(), 'late final words');
+      },
+    );
+
+    test('gives up waiting after the final-result timeout', () async {
+      final plugin = _FakeSttPlugin();
+      final service = SpeechToTextService(
+        plugin,
+        null,
+        const Duration(milliseconds: 10),
+      );
+      await service.init(preferredLocaleId: 'en_US');
+      await service.start(
+        localeId: 'en_US',
+        maxDuration: const Duration(seconds: 60),
+      );
+      plugin.emitResult('partial only');
+      expect(await service.stop(), 'partial only');
+    });
+
+    test('recognizer error with no text → SpeechRecognitionFailure', () async {
       final plugin = _FakeSttPlugin();
       final service = SpeechToTextService(plugin);
+      await service.init(preferredLocaleId: 'en_US');
+      await service.start(
+        localeId: 'en_US',
+        maxDuration: const Duration(seconds: 60),
+      );
+      plugin.emitError('error_language_unavailable');
+      await expectLater(
+        service.stop(),
+        throwsA(
+          isA<SpeechRecognitionFailure>().having(
+            (f) => f.code,
+            'code',
+            'error_language_unavailable',
+          ),
+        ),
+      );
+    });
+
+    test('a recognizer error that arrives after stop is surfaced', () async {
+      final plugin = _FakeSttPlugin()
+        ..errorAfterStop = 'error_language_unavailable';
+      final service = SpeechToTextService(plugin);
+      await service.init(preferredLocaleId: 'en_US');
+      await service.start(
+        localeId: 'en_US',
+        maxDuration: const Duration(seconds: 60),
+      );
+      await expectLater(
+        service.stop(),
+        throwsA(isA<SpeechRecognitionFailure>()),
+      );
+    });
+
+    test('cancel releases a stop still waiting for the final result', () async {
+      final plugin = _FakeSttPlugin();
+      final service = SpeechToTextService(plugin);
+      await service.init(preferredLocaleId: 'en_US');
+      await service.start(
+        localeId: 'en_US',
+        maxDuration: const Duration(seconds: 60),
+      );
+      plugin.emitResult('discard me');
+      final pending = service.stop();
+      await service.cancel();
+      expect(await pending, isEmpty);
+    });
+
+    test(
+      'a failing platform stop → error_stop_failed, next capture works',
+      () async {
+        final plugin = _FakeSttPlugin()..stopThrows = true;
+        final service = SpeechToTextService(plugin);
+        await service.init(preferredLocaleId: 'en_US');
+        await service.start(
+          localeId: 'en_US',
+          maxDuration: const Duration(seconds: 60),
+        );
+        plugin.emitResult('lost');
+        await expectLater(
+          service.stop(),
+          throwsA(
+            isA<SpeechRecognitionFailure>().having(
+              (f) => f.code,
+              'code',
+              'error_stop_failed',
+            ),
+          ),
+        );
+
+        plugin
+          ..stopThrows = false
+          ..finalAfterStop = 'next words';
+        await service.start(
+          localeId: 'en_US',
+          maxDuration: const Duration(seconds: 60),
+        );
+        expect(await service.stop(), 'next words');
+      },
+    );
+
+    test('an error delivered after cancel is ignored', () async {
+      final plugin = _FakeSttPlugin();
+      final service = SpeechToTextService(plugin);
+      await service.init(preferredLocaleId: 'en_US');
+      await service.start(
+        localeId: 'en_US',
+        maxDuration: const Duration(seconds: 60),
+      );
+      final pending = service.stop();
+      await service.cancel();
+      plugin.emitError('error_client');
+      expect(await pending, isEmpty);
+    });
+
+    test(
+      '"nothing heard" errors stay a silent empty transcript (#12)',
+      () async {
+        final plugin = _FakeSttPlugin();
+        final service = SpeechToTextService(plugin);
+        await service.init(preferredLocaleId: 'en_US');
+        await service.start(
+          localeId: 'en_US',
+          maxDuration: const Duration(seconds: 60),
+        );
+        plugin.emitError('error_no_match');
+        expect(await service.stop(), isEmpty);
+      },
+    );
+
+    test('an error after text was recognized keeps the text', () async {
+      final plugin = _FakeSttPlugin();
+      final service = SpeechToTextService(plugin);
+      await service.init(preferredLocaleId: 'en_US');
+      await service.start(
+        localeId: 'en_US',
+        maxDuration: const Duration(seconds: 60),
+      );
+      plugin.emitResult('kept words');
+      plugin.emitError('error_server_disconnected');
+      expect(await service.stop(), 'kept words');
+    });
+
+    test('cancel discards the transcript and never returns text', () async {
+      final plugin = _FakeSttPlugin();
+      final service = SpeechToTextService(
+        plugin,
+        null,
+        const Duration(milliseconds: 10),
+      );
       await service.init(preferredLocaleId: 'en_US');
 
       await service.start(
