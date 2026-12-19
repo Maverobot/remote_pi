@@ -3882,6 +3882,248 @@ describe("session sync", () => {
     _setSessionStartedAtForTest(null);
   });
 
+  function syncFrames(id = "branch-sync") {
+    const relay = relayRef.current!;
+    const before = relay.send.mock.calls.length;
+    routeClientMessage({ type: "session_sync", id }, { abort() {} });
+    return relay.send.mock.calls.slice(before).map(c => decodeSentCt(c[0] as string).inner);
+  }
+
+  function syncHistory(frames = syncFrames()) {
+    const histories = frames.filter(f => f.type === "session_history");
+    expect(histories).toHaveLength(1);
+    expect(histories[0]!.in_reply_to).toBe("branch-sync");
+    return histories[0] as Extract<ServerMessage, { type: "session_history" }>;
+  }
+
+  test("session_sync drops the oldest events until images fit and reanchors retained thinking", async () => {
+    await _pairForTest("image-owner");
+    const end = captureEventHarness().handler("message_end");
+    const reply = (timestamp: number, text: string) => end({ type: "message_end", message: {
+      role: "assistant", timestamp, stopReason: "stop", content: [{ type: "thinking", thinking: text }, { type: "text", text }],
+    } });
+    reply(1, "old");
+    const data = "A".repeat(1536 * 1024);
+    for (const timestamp of [2, 3, 4]) {
+      end({ type: "message_end", message: { role: "user", timestamp, content: [
+        { type: "text", text: `image ${timestamp}` }, { type: "image", mimeType: "image/png", data },
+      ] } });
+    }
+    reply(5, "new");
+    const frames = syncFrames();
+    const history = syncHistory(frames);
+    expect(history.truncated).toBe(true);
+    expect(history.events.map(e => e.ts)).toEqual([3, 4, 5]);
+    for (const event of history.events.slice(0, 2)) {
+      expect(event.type === "user_input" && event.images?.[0]?.data.length).toBe(data.length);
+    }
+    expect(history.thinking_history?.count).toBe(1);
+    expect(frames.filter(f => f.type === "pong")).toMatchObject([
+      { thinking: { text: "new", history: { index: 0, before_event: 2 } } },
+    ]);
+  });
+
+  test("session_sync keeps the newest text without an oversized image, or sends empty history if text alone is too big", async () => {
+    await _pairForTest("large-owner");
+    const large = "A".repeat(4 * 1024 * 1024);
+    _setMessageBufferForTest([{ role: "user", timestamp: 1, content: [
+      { type: "text", text: "caption" }, { type: "image", mimeType: "image/png", data: large },
+    ] }]);
+    const history = syncHistory();
+    expect(history.truncated).toBe(true);
+    expect(history.events).toEqual([{ type: "user_input", id: "sync_1", text: "caption", ts: 1 }]);
+    _setMessageBufferForTest([{ role: "user", timestamp: 2, content: large }]);
+    expect(syncHistory()).toMatchObject({ events: [], truncated: true, eos: true });
+  });
+
+  test("session_sync skips an oversized supplement and still sends the remaining thinking", async () => {
+    await _pairForTest("large-thinking-owner");
+    const end = captureEventHarness().handler("message_end");
+    // The first snapshot fits live but not with the longer sync reply ID.
+    for (const thinking of ["A".repeat(4 * 1024 * 1024 - 1024), "small"]) {
+      end({ type: "message_end", message: { role: "assistant", timestamp: 1, stopReason: "stop", content: [{ type: "thinking", thinking }] } });
+    }
+    const frames = syncFrames("s".repeat(1024));
+    expect(frames.filter(f => f.type === "session_history")).toMatchObject([{ thinking_history: { count: 1, truncated: true } }]);
+    expect(frames.filter(f => f.type === "pong")).toMatchObject([{ thinking: { text: "small", history: { index: 0 } } }]);
+    expect(frames.some(f => f.type === "error")).toBe(false);
+  });
+
+  test("session_sync reports unexpected mapping failures instead of throwing", async () => {
+    await _pairForTest("mapping-owner");
+    _setMessageBufferForTest([{ role: "user", get content() { throw new Error("unreadable message"); } }]);
+    expect(syncFrames().filter(f => f.type === "error")).toMatchObject([
+      { in_reply_to: "branch-sync", code: "internal_error", message: expect.stringContaining("unreadable message") },
+    ]);
+  });
+
+  test("session_start restores only current branch messages and compactions in session_sync order", async () => {
+    await _pairForTest("branch-owner");
+    const harness = captureEventHarness();
+    const sessionManager = {
+      getSessionId: () => "resumed",
+      getEntries: () => [{ type: "message", message: { role: "user", content: "abandoned" } }],
+      getBranch: () => [
+        { type: "message", message: { role: "user", content: "question", timestamp: 1 } },
+        { type: "custom_message", content: "ignored" },
+        { type: "message", message: { role: "assistant", timestamp: 2, content: [
+          { type: "text", text: "answer" },
+          { type: "toolCall", id: "tool", name: "read", arguments: { path: "file" } },
+        ] } },
+        { type: "message", message: { role: "toolResult", toolCallId: "tool", timestamp: 3, content: [{ type: "text", text: "result" }] } },
+        { type: "compaction", summary: "recap", timestamp: "1970-01-01T00:00:00.004Z", tokensBefore: 123 },
+      ],
+    };
+    harness.handler("session_start")({ type: "session_start" }, { sessionManager });
+    expect(syncHistory().events).toEqual([
+      { type: "user_input", id: "sync_1", text: "question", ts: 1 },
+      { type: "agent_message", in_reply_to: "sync_1", text: "answer", ts: 2 },
+      { type: "tool_request", tool_call_id: "tool", tool: "read", args: { path: "file" }, ts: 2 },
+      { type: "tool_result", tool_call_id: "tool", result: "result", ts: 3 },
+      { type: "compaction", summary: "recap", tokens_before: 123, ts: 4 },
+    ]);
+  });
+
+  test("session_start replaces the previous session's buffer when the SDK session changes", async () => {
+    await _pairForTest("switch-owner");
+    const start = captureEventHarness().handler("session_start");
+    for (const id of ["first", "second"]) {
+      start({ type: "session_start" }, { sessionManager: {
+        getSessionId: () => id,
+        getBranch: () => [{ type: "message", message: { role: "user", content: id, timestamp: 1 } }],
+      } });
+      expect(syncHistory().events).toEqual([{ type: "user_input", id: "sync_1", text: id, ts: 1 }]);
+    }
+  });
+
+  test("a stale message_end cannot append to the new session's history", async () => {
+    await _pairForTest("stale-owner");
+    const harness = captureEventHarness();
+    for (const id of ["A", "B"]) {
+      harness.handler("session_start")({ type: "session_start" }, { sessionManager: {
+        getSessionId: () => id,
+        getBranch: () => [{ type: "message", message: { role: "user", content: id, timestamp: 1 } }],
+      } });
+    }
+    harness.handler("message_end")({ type: "message_end", message: {
+      role: "assistant", timestamp: 2, stopReason: "stop", content: [
+        { type: "thinking", thinking: "A's summary" }, { type: "text", text: "A's answer" },
+      ],
+    } }, { sessionManager: { getSessionId: () => { throw new Error("stale"); } } });
+    const history = syncHistory();
+    expect(history.events).toEqual([{ type: "user_input", id: "sync_1", text: "B", ts: 1 }]);
+    expect(history.thinking_history).toMatchObject({ session_id: "B", count: 0 });
+  });
+
+  test("session_start clears the previous session before reading a failing branch", async () => {
+    await _pairForTest("failed-switch-owner");
+    const start = captureEventHarness().handler("session_start");
+    start({ type: "session_start" }, { sessionManager: {
+      getSessionId: () => "A",
+      getBranch: () => [{ type: "message", message: { role: "user", content: "private to A", timestamp: 1 } }],
+    } });
+    expect(syncHistory().events).toHaveLength(1);
+    start({ type: "session_start" }, { sessionManager: {
+      getSessionId: () => "B", getBranch: () => { throw new Error("unavailable"); },
+    } });
+    expect(syncHistory()).toMatchObject({ events: [], thinking_history: { session_id: "B" } });
+  });
+
+  test("a turn before session_start anchors live thinking after saved events", async () => {
+    await _pairForTest("early-turn-owner");
+    const harness = captureEventHarness();
+    const saved: { type: string; message: unknown }[] = [
+      { type: "message", message: { role: "user", content: "saved", timestamp: 1 } },
+      { type: "message", message: { role: "user", content: "question", timestamp: 2 } },
+    ];
+    const getBranch = vi.fn(() => saved);
+    const ctx = { sessionManager: { getSessionId: () => "early-turn", getBranch } };
+    const partial = { role: "assistant", timestamp: 3, content: [{ type: "thinking", thinking: "summary" }] };
+    harness.handler("message_start")({ type: "message_start", message: partial }, ctx);
+    harness.handler("message_update")({ type: "message_update", message: partial, assistantMessageEvent: {
+      type: "thinking_end", contentIndex: 0, content: "summary", partial,
+    } }, ctx);
+    const message = { ...partial, stopReason: "stop", content: [...partial.content, { type: "text", text: "answer" }] };
+    harness.handler("message_end")({ type: "message_end", message }, ctx);
+    // The SDK persists only after message_end returns.
+    saved.push({ type: "message", message });
+    harness.handler("session_start")({ type: "session_start" }, ctx);
+    const frames = syncFrames();
+    expect(syncHistory(frames).events.map(e => e.ts)).toEqual([1, 2, 3]);
+    expect(frames.filter(f => f.type === "pong")).toMatchObject([
+      { thinking: { text: "summary", history: { index: 0, before_event: 2 } } },
+    ]);
+    expect(getBranch).toHaveBeenCalledOnce();
+  });
+
+  test.each(["before", "after"])("session_compact %s session_start keeps the saved compaction once in branch order", async (when) => {
+    await _pairForTest("saved-compact-owner");
+    const harness = captureEventHarness();
+    const compactionEntry = { type: "compaction", id: "compact", summary: "recap", tokensBefore: 12, timestamp: new Date(2).toISOString() };
+    const ctx = { sessionManager: { getSessionId: () => "saved-compact", getBranch: () => [
+      { type: "message", message: { role: "user", content: "saved", timestamp: 1 } },
+      compactionEntry,
+      { type: "message", message: { role: "user", content: "later", timestamp: 3 } },
+    ] } };
+    if (when === "after") harness.handler("session_start")({ type: "session_start" }, ctx);
+    harness.handler("session_compact")({ type: "session_compact", compactionEntry }, ctx);
+    expect(syncHistory().events).toEqual([
+      { type: "user_input", id: "sync_1", text: "saved", ts: 1 },
+      { type: "compaction", summary: "recap", tokens_before: 12, ts: 2 },
+      { type: "user_input", id: "sync_3", text: "later", ts: 3 },
+    ]);
+  });
+
+  test("session_compact appends a new live compaction only once per id", async () => {
+    await _pairForTest("live-compact-owner");
+    const harness = captureEventHarness();
+    const ctx = { sessionManager: { getSessionId: () => "live-compact", getBranch: () => [
+      { type: "message", message: { role: "user", content: "saved", timestamp: 1 } },
+    ] } };
+    harness.handler("session_start")({ type: "session_start" }, ctx);
+    const compact = harness.handler("session_compact");
+    const compactionEntry = { type: "compaction", id: "new", summary: "live recap", tokensBefore: 34 };
+    compact({ type: "session_compact", compactionEntry }, ctx);
+    compact({ type: "session_compact", compactionEntry }, ctx);
+    expect(syncHistory().events).toMatchObject([
+      { type: "user_input", text: "saved" },
+      { type: "compaction", summary: "live recap", tokens_before: 34 },
+    ]);
+  });
+
+  test("session_start retries an empty branch but preserves live messages on the same session", async () => {
+    await _pairForTest("reload-owner");
+    const harness = captureEventHarness();
+    const start = harness.handler("session_start");
+    const getBranch = vi.fn(() => [{ type: "message", message: { role: "user", content: "saved", timestamp: 1 } }])
+      .mockReturnValueOnce([]);
+    const ctx = { sessionManager: { getSessionId: () => "same", getBranch } };
+    start({ type: "session_start" }, ctx);
+    start({ type: "session_start" }, ctx);
+    harness.handler("message_end")({ type: "message_end", message: { role: "user", content: "live", timestamp: 2 } }, ctx);
+    start({ type: "session_start" }, ctx);
+    expect(syncHistory().events).toEqual([
+      { type: "user_input", id: "sync_1", text: "saved", ts: 1 },
+      { type: "user_input", id: "sync_2", text: "live", ts: 2 },
+    ]);
+  });
+
+  test.each([
+    ["missing manager", undefined],
+    ["throwing getSessionId", { getSessionId: () => { throw new Error("stale"); } }],
+    ["missing getBranch", { getSessionId: () => "test-parent" }],
+    ["throwing getBranch", { getSessionId: () => "test-parent", getBranch: () => { throw new Error("unavailable"); } }],
+  ] as const)("session_start keeps history and binds the fresh context with a %s", async (_, sessionManager) => {
+    await _pairForTest("partial-owner");
+    const harness = captureEventHarness();
+    harness.handler("message_end")({ type: "message_end", message: { role: "user", content: "live", timestamp: 1 } });
+    const abort = vi.fn();
+    harness.handler("session_start")({ type: "session_start" }, { sessionManager, abort });
+    routeClientMessage({ type: "cancel", id: "abort", target_id: "turn" }, { abort() {} });
+    expect(abort).toHaveBeenCalledOnce();
+    expect(syncHistory().events).toEqual([{ type: "user_input", id: "sync_1", text: "live", ts: 1 }]);
+  });
+
   test("thinking capture without connected peers replays final-only summaries and in-flight text", async () => {
     const harness = captureEventHarness();
     harness.handler("message_end")({ type: "message_end", message: { role: "assistant", stopReason: "stop", timestamp: 1, content: [{ type: "thinking", thinking: "offline summary" }] } });
@@ -4361,18 +4603,32 @@ describe("session sync", () => {
     expect(JSON.stringify(frames)).not.toContain("never-wire");
   });
 
-  test("daemon fresh reset invalidates all owners without inventing SDK scope during exit window", async () => {
+  test.each(["current", "previous"])("daemon fresh reset invalidates all owners during exit with a %s session buffer", async (owner) => {
     await _pairForTest("thinking-owner-a");
     await _pairAdditionalForTest("thinking-owner-b", "Other phone");
     const status = captureHandler("remote-pi status");
     await status("", makeMockCtx()); // no in-process newSession method
     const harness = captureEventHarness();
+    const ctx = { sessionManager: {
+      getSessionId: () => "test-parent",
+      getBranch: () => [{ type: "message", message: { role: "user", content: "old", timestamp: 1 } }],
+    } };
+    const start = harness.handler("session_start");
+    if (owner === "previous") {
+      start({ type: "session_start" }, { sessionManager: { ...ctx.sessionManager, getSessionId: () => "previous" } });
+      start({ type: "session_start" }, { sessionManager: { getSessionId: () => "test-parent" } });
+    } else {
+      start({ type: "session_start" }, ctx);
+    }
+    expect(syncHistory().events).toHaveLength(owner === "previous" ? 0 : 1);
     const before = relayRef.current!.send.mock.calls.length;
     const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
     vi.useFakeTimers();
     process.env["REMOTE_PI_DAEMON"] = "1";
     try {
       routeClientMessage({ type: "session_new", id: "fresh" }, { abort() {} });
+      harness.handler("message_start")({ type: "message_start", message: { role: "user" } }, ctx);
+      start({ type: "session_start" }, ctx);
       routeClientMessage({ type: "session_sync", id: "during-exit" }, { abort() {} });
       harness.handler("message_end")({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "thinking", thinking: "stale" }], timestamp: 4 } });
       const frames = relayRef.current!.send.mock.calls.slice(before).map(c => decodeSentCt(c[0] as string));
@@ -4380,6 +4636,7 @@ describe("session sync", () => {
       expect(resets.map(f => f.peer).sort()).toEqual(["thinking-owner-a", "thinking-owner-b"]);
       for (const reset of resets) expect(reset.inner).toMatchObject({ thinking_reset_pending: true, events: [] });
       const transitional = frames.find(f => f.inner.type === "session_history" && f.inner.in_reply_to === "during-exit")!.inner;
+      expect(transitional.events).toEqual([]);
       expect(transitional).not.toHaveProperty("thinking_history");
       expect(transitional).not.toHaveProperty("thinking_reset_pending");
       expect(frames.some(f => f.inner.type === "pong" && "thinking" in f.inner)).toBe(false);

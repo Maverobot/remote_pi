@@ -33,7 +33,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { HOST_PI_VERSION, supportsSessionControlDispatch } from "./host_version.js";
-import { ThinkingCapture, thinkingFrame, checkedThinkingFrame } from "./thinking_capture.js";
+import { ThinkingCapture, ThinkingPayloadTooLarge, thinkingFrame, checkedThinkingFrame } from "./thinking_capture.js";
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
@@ -884,13 +884,11 @@ function _refreshFooter(ctx?: { ui?: { setStatus?: unknown; setTitle?: unknown }
   }
 }
 
-// Epoch ms when the state machine entered 'started' (last /remote-pi start).
-// Used by session_sync to let the app detect Pi restarts (and force a full
-// replay). Cleared on _goIdle.
+// Epoch ms of the first relay start or latest session_new reset. Preserved
+// across relay stop/start so session_sync can distinguish a Pi restart.
 let _sessionStartedAt: number | null = null;
 
-// Snapshot of agent messages, captured on every agent_end event. Used to
-// answer session_sync. Cleared on _goIdle.
+// Current SDK branch plus live message_end and session_compact entries for session_sync.
 type BufferMsg = {
   role: "user" | "assistant" | "toolResult" | string;
   content?: unknown;
@@ -904,6 +902,53 @@ type BufferMsg = {
   tokensBefore?: number;
 };
 let _messageBuffer: BufferMsg[] = [];
+let _messageBufferCompactionIds = new Set<string>();
+let _messageBufferSession: { id: string; reset: boolean } | undefined;
+
+// Another extension can start a turn before our session_start runs. Seed
+// before recording any live source positions, not just at session_start.
+function _seedMessageBuffer(ctx?: ExtensionContext, { retryEmpty = false } = {}): string | undefined {
+  let sessionId: string | undefined;
+  try {
+    const manager = ctx?.sessionManager;
+    if (!manager) return;
+    sessionId = manager.getSessionId();
+    if (typeof sessionId !== "string" || !sessionId.trim()) return;
+    _thinkingCapture.setSession(sessionId);
+    if (_messageBufferSession?.id !== sessionId) {
+      // A missing or unreadable branch must not expose the previous session.
+      _messageBuffer = [];
+      _messageBufferCompactionIds.clear();
+      _messageBufferSession = { id: sessionId, reset: false };
+    } else if (!retryEmpty || _messageBuffer.length > 0 || _messageBufferSession.reset) {
+      return sessionId;
+    }
+    if (typeof manager.getBranch !== "function") return sessionId;
+
+    const messages: BufferMsg[] = [];
+    const compactionIds = new Set<string>();
+    for (const entry of manager.getBranch()) {
+      if (entry.type === "message") {
+        const { message } = entry;
+        if (message.role === "user" || message.role === "assistant" || message.role === "toolResult") {
+          messages.push(message);
+        }
+      } else if (entry.type === "compaction") {
+        if (entry.id) compactionIds.add(entry.id);
+        messages.push({
+          role: "compaction", content: entry.summary,
+          timestamp: Date.parse(entry.timestamp), tokensBefore: entry.tokensBefore,
+        });
+      }
+    }
+    _messageBuffer = messages;
+    _messageBufferCompactionIds = compactionIds;
+  } catch {
+    // A stale or partial SDK context must not interrupt live events or publish a partial branch.
+  }
+  return sessionId;
+}
+
 const _thinkingCapture = new ThinkingCapture(() => _myRoomId || "main", _broadcastToActive);
 type PendingSteer = { id: string; text: string };
 let _pendingSteers: PendingSteer[] = [];
@@ -1118,6 +1163,8 @@ export function _getCachedPublicKeyForTest(): string | null {
 
 export function _setMessageBufferForTest(msgs: unknown[]): void {
   _messageBuffer = msgs as BufferMsg[];
+  _messageBufferCompactionIds.clear();
+  _messageBufferSession = undefined;
   _thinkingCapture.clear();
 }
 
@@ -1583,8 +1630,7 @@ function _goIdle(
   // Preserve _sessionStartedAt + _messageBuffer across stop/start cycles.
   // The Pi agent session outlives the relay connection — `message_end` keeps
   // firing for terminal turns even while idle, and the buffer must survive
-  // so those turns appear in the next session_sync. Only a Pi process
-  // restart resets these (init-time values).
+  // so those turns appear in the next session_sync.
 
   _state = "idle";
   _refreshFooter();
@@ -2648,8 +2694,8 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
   });
 
   pi.on("message_start", (event, ctx) => {
-    if (event.message?.role === "assistant") {
-      _thinkingCapture.setSession(ctx.sessionManager.getSessionId());
+    const sessionId = _seedMessageBuffer(ctx);
+    if (sessionId && event.message?.role === "assistant") {
       _thinkingCapture.start(event.message, _messageBuffer.length, _currentTurnId ?? undefined);
     }
     const message = event?.message as BufferMsg | undefined;
@@ -2658,8 +2704,8 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
   });
 
   pi.on("message_update", (event, ctx) => {
-    if (event.assistantMessageEvent.type.startsWith("thinking_")) {
-      _thinkingCapture.setSession(ctx.sessionManager.getSessionId());
+    const sessionId = _seedMessageBuffer(ctx);
+    if (sessionId && event.assistantMessageEvent.type.startsWith("thinking_")) {
       _thinkingCapture.update(event, _messageBuffer.length, _currentTurnId ?? undefined);
     }
     if (!_anyPeerActive() || !_currentTurnId) return;
@@ -2704,8 +2750,8 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
   // or RPC. Previous impl overwrote on `agent_end` and lost everything but the
   // last turn (see diagnostics 14, 15).
   pi.on("message_end", (event, ctx) => {
-    if (event.message?.role === "assistant") {
-      _thinkingCapture.setSession(ctx.sessionManager.getSessionId());
+    const sessionId = _seedMessageBuffer(ctx);
+    if (sessionId && event.message?.role === "assistant") {
       _thinkingCapture.end(event.message, _messageBuffer.length, _currentTurnId ?? undefined);
     }
     const m = event?.message as { role?: string; content?: unknown; stopReason?: string; errorMessage?: string } | undefined;
@@ -2713,7 +2759,8 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
     if (m.role === "user" && _anyPeerActive()) {
       _broadcastConsumedSteerForUserContent(m.content);
     }
-    if (m.role === "user" || m.role === "assistant" || m.role === "toolResult") {
+    // A stale callback may outlive its session; never append it to another owner's history.
+    if ((sessionId || !_messageBufferSession) && (m.role === "user" || m.role === "assistant" || m.role === "toolResult")) {
       _messageBuffer.push(m as unknown as BufferMsg);
     }
     // Forward a failed turn to connected owners. Without this the app just
@@ -2803,15 +2850,18 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
     }
     _publishWorking(true);
   });
-  pi.on("session_compact", (event) => {
-    const entry = event?.compactionEntry as { summary?: unknown; tokensBefore?: unknown } | undefined;
+  pi.on("session_compact", (event, ctx) => {
+    const sessionId = _seedMessageBuffer(ctx);
+    const entry = event?.compactionEntry;
     const summary = typeof entry?.summary === "string" ? entry.summary : "";
     const tokensBefore = typeof entry?.tokensBefore === "number" ? entry.tokensBefore : 0;
     const ts = Date.now();
-    // (2) Persist in history: the CompactionEntry never reaches _messageBuffer
-    // via message_end (only user/assistant/toolResult), so push a synthetic
-    // marker the mapper turns into a `compaction` event — survives session_sync.
-    _messageBuffer.push({ role: "compaction", content: summary, timestamp: ts, tokensBefore });
+    // Unlike message_end, session_compact fires after persistence, so the
+    // branch may already contain this marker in its original position.
+    if ((sessionId || !_messageBufferSession) && (!entry?.id || !_messageBufferCompactionIds.has(entry.id))) {
+      _messageBuffer.push({ role: "compaction", content: summary, timestamp: ts, tokensBefore });
+      if (entry?.id) _messageBufferCompactionIds.add(entry.id);
+    }
     // (1) Live result to every connected owner.
     _broadcastToActive({ type: "compaction", summary, tokens_before: tokensBefore, ts });
     // (3) Working ends.
@@ -2825,10 +2875,10 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
   // New session. Fires on startup/new/fork/reload/resume; the ctx is always
   // bound to the current session.
   pi.on("session_start", (_event, ctx) => {
+    const sessionId = _seedMessageBuffer(ctx, { retryEmpty: true });
     _lastEventCtx = ctx;
-    _thinkingCapture.setSession(ctx.sessionManager.getSessionId());
     if (!_backgroundProgress && pi.events) _backgroundProgress = createBackgroundProgressBridge(pi.events);
-    _backgroundProgress?.setSession(ctx.sessionManager.getSessionId());
+    if (sessionId) _backgroundProgress?.setSession(sessionId);
     // session_shutdown disposes per-session pi-ask subscriptions. A host that
     // reuses this module instance does NOT re-run the factory, so rebind the
     // bridge here; fresh-module hosts already created theirs in the factory.
@@ -3481,12 +3531,10 @@ async function _cmdStart(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<voi
   // Set _sessionStartedAt ONLY on first /remote-pi start since process boot.
   // Subsequent start cycles (after stop) preserve the original epoch so the
   // app keeps treating it as the same session (and merges new events from
-  // the terminal turns that happened during the idle window). Pi process
-  // restart is the only thing that produces a fresh session_started_at.
+  // the terminal turns that happened during the idle window).
   if (_sessionStartedAt === null) _sessionStartedAt = Date.now();
-  // _messageBuffer intentionally preserved across stop/start — it accumulates
-  // message_end events for the lifetime of the Pi process, including turns
-  // initiated from the terminal while the relay was disconnected.
+  // Relay stop/start preserves the SDK branch seeded at session_start and
+  // live turns added from the terminal while the relay was disconnected.
 
   relay.on("close", () => _onRelayClose(relay));
 
@@ -5236,7 +5284,41 @@ function _handleSessionSync(
   sender: PlainPeerChannel,
   msg: Extract<ClientMessage, { type: "session_sync" }>,
 ): void {
-  _sendQueuedState(sender);
+  function reportError(err: unknown): void {
+    try {
+      sender.send({ type: "error", in_reply_to: msg.id, code: "internal_error", message: String(err) });
+    } catch { /* Never propagate a failed error reply into the relay listener. */ }
+  }
+
+  try {
+    _sendQueuedState(sender);
+    _sendSessionHistory(sender, msg);
+  } catch (err) {
+    reportError(err);
+  }
+  if (_sessionStartedAt === null) return;
+
+  try {
+    // Plan/57 — replay ask_user flows still awaiting an answer. The bridge
+    // broadcasts `started` once; a peer that connects afterwards would otherwise
+    // see the tool call as plain history text while the desktop stays blocked on
+    // the TUI dialog (reproduced: close the app, fire ask_user, reopen → no
+    // sheet). Sent AFTER the history so the modal opens over a synced chat, and
+    // per-sender like the rest of this handler — a sync from owner A must not
+    // pop a modal on owner B. Unanswered flows survive long offline periods;
+    // completion or session teardown removes them from replay.
+    for (const req of _extensionUiBridge?.pendingRequests() ?? []) {
+      sender.send(req);
+    }
+  } catch (err) {
+    reportError(err);
+  }
+}
+
+function _sendSessionHistory(
+  sender: PlainPeerChannel,
+  msg: Extract<ClientMessage, { type: "session_sync" }>,
+): void {
   if (_sessionStartedAt === null) {
     sender.send(checkedThinkingFrame({
       type: "session_history",
@@ -5259,42 +5341,61 @@ function _handleSessionSync(
 
   const sourceIndices: number[] = [];
   const allEvents = _mapAgentMessagesToEvents(_messageBuffer, sourceIndices);
-  const thinking = _thinkingCapture.suspended ? null : _thinkingCapture.history(sourceIndices, effectiveLimit);
-  const slice = effectiveLimit > 0 ? allEvents.slice(-effectiveLimit) : [];
-  const truncated = allEvents.length > effectiveLimit;
+  const events = effectiveLimit > 0 ? allEvents.slice(-effectiveLimit) : [];
+  let limit = effectiveLimit;
+  let truncated = allEvents.length > effectiveLimit;
 
-  sender.send(checkedThinkingFrame({
-    type: "session_history",
-    in_reply_to: msg.id,
-    session_started_at: _sessionStartedAt,
-    events: slice,
-    ...(thinking ? { thinking_history: thinking.manifest } : {}),
-    eos: true,
-    truncated,
-    ...(_myRoomId ? { room_id: _myRoomId } : {}),
-  }));
+  while (true) {
+    const thinking = _thinkingCapture.suspended ? null : _thinkingCapture.history(sourceIndices, limit);
+    const frame: ServerMessage = {
+      type: "session_history",
+      in_reply_to: msg.id,
+      session_started_at: _sessionStartedAt,
+      events,
+      ...(thinking ? { thinking_history: thinking.manifest } : {}),
+      eos: true,
+      truncated,
+      ...(_myRoomId ? { room_id: _myRoomId } : {}),
+    };
+    try {
+      checkedThinkingFrame(frame);
+    } catch (err) {
+      if (!(err instanceof ThinkingPayloadTooLarge) || !events.length) throw err;
+      // Preserve the newest suffix, then try the final caption without images.
+      const oldest = events[0]!;
+      if (events.length === 1 && oldest.type === "user_input" && oldest.images) delete oldest.images;
+      else events.shift();
+      limit = events.length;
+      truncated = true;
+      continue;
+    }
 
-  for (const snapshot of thinking?.snapshots ?? []) sender.send(thinkingFrame(snapshot, msg.id));
-
-  // Plan/57 — replay ask_user flows still awaiting an answer. The bridge
-  // broadcasts `started` once; a peer that connects afterwards would otherwise
-  // see the tool call as plain history text while the desktop stays blocked on
-  // the TUI dialog (reproduced: close the app, fire ask_user, reopen → no
-  // sheet). Sent AFTER the history so the modal opens over a synced chat, and
-  // per-sender like the rest of this handler — a sync from owner A must not
-  // pop a modal on owner B. Unanswered flows survive long offline periods;
-  // completion or session teardown removes them from replay.
-  for (const req of _extensionUiBridge?.pendingRequests() ?? []) {
-    sender.send(req);
+    // The reply ID and anchor can push a live snapshot over the bound. Check
+    // before sending the manifest so its count and indices remain contiguous.
+    const supplements: ServerMessage[] = [];
+    if (thinking) {
+      for (const snapshot of thinking.snapshots) {
+        if (snapshot.history) snapshot.history.index = supplements.length;
+        try {
+          supplements.push(thinkingFrame(snapshot, msg.id));
+        } catch (err) {
+          if (!(err instanceof ThinkingPayloadTooLarge)) throw err;
+          thinking.manifest.truncated = true;
+        }
+      }
+      thinking.manifest.count = supplements.length;
+    }
+    sender.send(frame);
+    for (const supplement of supplements) sender.send(supplement);
+    return;
   }
 }
 
 /**
  * Resets the Pi-side session view when a `session_new` is ACCEPTED. The app's
  * New Session clears its local store on `action_ok`, but that alone isn't
- * durable: `_messageBuffer` (which answers `session_sync`) is append-only and
- * `_sessionStartedAt` is stamped once, so a later reconnect/restart would
- * replay the OLD history. We clear the buffer, restamp the clock, and
+ * durable: a sync before SDK replacement could replay the old branch.
+ * We clear the buffer, restamp the clock, and
  * broadcast an EMPTY `session_history` — the exact shape `_handleSessionSync`
  * sends, just with `events: []` — so every attached owner drops the stale
  * conversation. The app's `_applyHistory` substitutes its cache wholesale, so
@@ -5308,6 +5409,9 @@ function _resetSessionForNew(inReplyTo: string, pendingSdk = false): void {
   if (pendingSdk) _thinkingCapture.suspend();
   else _thinkingCapture.setSession(_thinkingCapture.scope.session_id, true);
   _messageBuffer = [];
+  _messageBufferCompactionIds.clear();
+  // Suppress branch replay until the SDK switches to the new session.
+  if (_messageBufferSession) _messageBufferSession = { id: _thinkingCapture.scope.session_id, reset: true };
   _pendingSteers = [];
   _lastConsumedSteerText = null;
   _resetQueuedItems({ broadcast: true });
