@@ -1915,7 +1915,9 @@ class SyncService extends Service {
       return;
     }
     if (_sawRemoteWorking && _working) {
-      _discardStreamingState();
+      // Pi publishes working=false at turn_end, before agent_done, so the
+      // streamed reply may still be unsaved here. Keep it, don't discard it.
+      _finalizeSegment();
       _setWorking(false);
     }
     _sawRemoteWorking = false;

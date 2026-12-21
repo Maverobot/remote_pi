@@ -3109,6 +3109,54 @@ void main() {
     },
   );
 
+  // Pi publishes working=false at turn_end, before agent_end sends
+  // agent_done, so the idle room meta arrives while the final reply is
+  // still only in the streaming buffer.
+  test(
+    'relay working=false before agent_done keeps the streamed reply',
+    () async {
+      final s = await setup();
+      s.ch.push(UserInput(id: 'u1', text: 'hi'));
+      s.ch.pushControl(
+        RoomAnnounced(peer: s.epk, roomId: 'main', startedAt: 1),
+      );
+      s.ch.pushControl(
+        RoomMetaUpdated(
+          peer: s.epk,
+          roomId: 'main',
+          working: true,
+          hasModel: false,
+          hasThinking: false,
+        ),
+      );
+      s.ch.push(AgentChunk(inReplyTo: 'u1', delta: 'long reply'));
+      await _settle();
+      expect(s.sync.streaming?.buffer, 'long reply');
+
+      s.ch.pushControl(
+        RoomMetaUpdated(
+          peer: s.epk,
+          roomId: 'main',
+          working: false,
+          hasModel: false,
+          hasThinking: false,
+        ),
+      );
+      await _settle();
+      s.ch.push(AgentDone(inReplyTo: 'u1'));
+      await _settle();
+
+      final assistant = messages(
+        s.epk,
+      ).where((m) => m.role == MsgRole.assistant).toList();
+      expect(assistant.map((m) => m.text), ['long reply']);
+      expect(s.sync.streaming, isNull);
+      expect(s.sync.isWorking, isFalse);
+      s.conn.dispose();
+      s.sync.dispose();
+    },
+  );
+
   // Plan/32 safety net — a sent message whose echo never comes back must not
   // spin forever; the optimistic bubble is removed SILENTLY after the timeout.
   group('no-echo send timeout', () {
