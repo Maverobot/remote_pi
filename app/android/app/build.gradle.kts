@@ -36,7 +36,10 @@ android {
     }
 
     defaultConfig {
-        applicationId = "work.jacobmoura.remotepi"
+        // Fork-owned id: upstream signs work.jacobmoura.remotepi with a key
+        // this fork can't use, so a shared id makes fork APKs fail to install
+        // over upstream ones. The Kotlin namespace stays upstream's.
+        applicationId = "io.github.maverobot.remotepi"
         // plan/23 § "Versão mínima Android" — the remote_pi_identity
         // plugin requires API 34 (Block Store + modern biometry), so
         // the app inherits the same floor. Bump intentional, recorded
