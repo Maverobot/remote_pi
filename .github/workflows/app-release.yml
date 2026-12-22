@@ -4,6 +4,10 @@
 # Produz: GitHub Release com `RemotePi.apk` assinado (keystore release) +
 # SHA256SUMS. Sem lojas — distribuição direta do APK.
 #
+# Fork (Maverobot/remote_pi): every app release is marked as the repository's
+# latest, because the app's update check reads
+# releases/latest/download/latest.json. There is no rp-s3 publishing step.
+#
 # Guarda anti-debug: o Gradle do app cai silenciosamente pras debug keys se o
 # key.properties faltar, então o job compara o fingerprint do certificado do
 # APK com o do keystore e FALHA se divergirem.
@@ -126,18 +130,16 @@ jobs:
           VERSION="${{ steps.v.outputs.version }}"
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" out/RemotePi.apk out/SHA256SUMS out/latest.json --clobber
+            gh release edit "$RELEASE_TAG" --latest
           else
             NOTES_FILE=$(mktemp)
             {
-              echo "APK Android assinado — instalação direta. Conferir integridade com o SHA256SUMS."
-              echo ""
-              echo "---"
-              echo "**Publicação no site (gate manual):** baixe o \`latest.json\` desta release e coloque em \`/Users/flutterando/app/data/\` no host do rp-s3 — só então o site e o aviso in-app passam a ofertar esta versão."
+              echo "Signed Android APK for direct install. Check its integrity against SHA256SUMS."
             } > "$NOTES_FILE"
             gh release create "$RELEASE_TAG" out/RemotePi.apk out/SHA256SUMS out/latest.json \
               --title "Remote Pi (app) ${VERSION}" \
               --notes-file "$NOTES_FILE" \
-              --latest=false
+              --latest
           fi
 
       - name: Resumo
@@ -148,7 +150,4 @@ jobs:
             echo "Release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
             echo ""
             echo "Asset: \`RemotePi.apk\` (assinado com o keystore release, verificado no job)."
-            echo ""
-            echo "**Próximo passo (manual):** baixar o \`latest.json\` da release e"
-            echo "colocar no rp-s3 (\`/Users/flutterando/app/data/\`) pra ir ao ar no site e no aviso in-app."
           } >> "$GITHUB_STEP_SUMMARY"

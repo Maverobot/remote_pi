@@ -18,8 +18,10 @@ class UpdateCheckerImpl implements UpdateChecker {
   })  : manifestUrl = manifestUrl ?? defaultManifestUrl,
         _dio = dio ?? _defaultDio(timeout);
 
+  /// The fork publishes `latest.json` as an asset of its newest app release;
+  /// app-release.yml marks every `app-v*` release as the repository's latest.
   static const String defaultManifestUrl =
-      'https://rp-s3.jacobmoura.work/downloads/app/latest.json';
+      'https://github.com/Maverobot/remote_pi/releases/latest/download/latest.json';
 
   final String manifestUrl;
   final Dio _dio;

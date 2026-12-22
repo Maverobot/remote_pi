@@ -47,7 +47,7 @@ class UpdateBannerViewModel extends ViewModel<UpdateBannerState> {
   final String fallbackUrl;
 
   static const String _kFallbackUrl =
-      'https://remote-pi.jacobmoura.work/download';
+      'https://github.com/Maverobot/remote_pi/releases/latest';
 
   bool _checked = false;
   bool _disposed = false;
