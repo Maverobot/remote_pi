@@ -2,142 +2,279 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:app/data/actions/actions_repository.dart';
+import 'package:app/data/files/file_picker_service.dart';
 import 'package:app/data/images/image_picker_service.dart';
 import 'package:app/domain/session_state.dart';
+import 'package:app/protocol/protocol.dart';
 import 'package:app/ui/chat/attachment/states/attachment_state.dart';
 import 'package:app/ui/core/viewmodel/viewmodel.dart';
 
-/// Drives the composer's ordered image attachment collection.
 class AttachmentViewModel extends ViewModel<AttachmentState> {
-  AttachmentViewModel(this._picker, this._actions)
-    : super(const AttachmentEmpty()) {
-    _metaSub = _actions.activeRoomMetaStream.listen((_) => _refreshVision());
-    // ignore: discarded_futures
-    _refreshVision();
+  AttachmentViewModel(
+    this._picker,
+    this._actions, {
+    IFilePickerService filePicker = const FilePickerService(),
+  }) : _filePicker = filePicker,
+       super(const AttachmentEmpty()) {
+    // The initial lookup may itself publish a pending room change. Subscribe
+    // after starting it so that notification cannot trigger a duplicate fetch.
+    unawaited(_refreshCapabilities());
+    _metaSub = _actions.activeRoomMetaStream.listen(
+      (_) => _refreshCapabilities(),
+    );
   }
 
   static const int maxImages = 10;
+  static const int _maxCtBytes = 3584 * 1024;
 
   final IImagePickerService _picker;
   final IActionsRepository _actions;
-
-  StreamSubscription<ActiveRoomMeta>? _metaSub;
-  bool _resolvingVision = false;
+  final IFilePickerService _filePicker;
+  late final StreamSubscription<ActiveRoomMeta> _metaSub;
+  int _catalogueRequest = 0;
+  bool _disposed = false;
 
   final StreamController<AttachHint> _hints =
       StreamController<AttachHint>.broadcast();
-
-  /// One-shot hints (permission denied / pick failed / image cap).
   Stream<AttachHint> get hints => _hints.stream;
 
-  bool get hasImage => state.images.isNotEmpty;
   int get imageCount => state.images.length;
   bool get canAddImages =>
-      state is! AttachmentPicking && imageCount < maxImages;
+      state is! AttachmentPicking &&
+      !state.attachBlockedByVision &&
+      imageCount < maxImages;
+  bool get canAddFiles => state is! AttachmentPicking && state.filesSupported;
 
-  // ---------------------------------------------------------------------------
-  // Picking
-  // ---------------------------------------------------------------------------
+  Future<void> pickFromCamera({String text = ''}) =>
+      _pickImages(text, () async {
+        final image = await _picker.pickFromCamera();
+        return image == null ? const [] : [image];
+      });
 
-  Future<void> pickFromCamera() => _pick(() async {
-    final image = await _picker.pickFromCamera();
-    return image == null ? const [] : [image];
-  });
-
-  Future<void> pickFromGallery() {
+  Future<void> pickFromGallery({String text = ''}) {
     final remaining = maxImages - imageCount;
-    return _pick(() => _picker.pickFromGallery(limit: remaining));
+    return _pickImages(text, () => _picker.pickFromGallery(limit: remaining));
   }
 
-  Future<void> _pick(Future<List<PickedImage>> Function() pick) async {
-    if (state is AttachmentPicking) return;
-    final existing = state.images;
-    if (existing.length >= maxImages) {
+  Future<void> _pickImages(
+    String text,
+    Future<List<PickedImage>> Function() pick,
+  ) async {
+    if (state is AttachmentPicking || state.attachBlockedByVision) return;
+    if (imageCount >= maxImages) {
       _emitHint(AttachHint.imageLimitReached);
       return;
     }
-
-    emit(
-      AttachmentPicking(
-        images: existing,
-        visionSupported: state.visionSupported,
-      ),
-    );
+    _update(picking: true);
     try {
       final picked = await pick();
-      final remaining = maxImages - existing.length;
-      final additions = picked.take(remaining).toList(growable: false);
-      final combined = [...existing, ...additions];
-      _emitImages(combined, state.visionSupported);
-      if (combined.length >= maxImages || picked.length > additions.length) {
-        _emitHint(AttachHint.imageLimitReached);
+      final combined = [...state.images];
+      for (final image in picked.take(maxImages - imageCount)) {
+        if (state.files.isNotEmpty &&
+            !_fits(text, [
+              ...combined,
+              image,
+            ], state.files.map((file) => file.metadata))) {
+          _emitHint(AttachHint.attachmentsTooLarge);
+          continue;
+        }
+        combined.add(image);
       }
+      _update(images: combined);
+      if (combined.length >= maxImages) _emitHint(AttachHint.imageLimitReached);
     } on ImagePermissionDeniedException {
-      _emitImages(existing, state.visionSupported);
+      _update();
       _emitHint(AttachHint.cameraPermissionDenied);
-    } catch (_) {
-      _emitImages(existing, state.visionSupported);
+    } on Exception {
+      _update();
       _emitHint(AttachHint.pickFailed);
     }
   }
 
-  /// Remove one preview without disturbing the order of remaining images.
-  void removeImageAt(int index) {
-    if (state is AttachmentPicking) return;
-    final images = state.images;
-    if (index < 0 || index >= images.length) return;
-    final remaining = [
-      for (var current = 0; current < images.length; current++)
-        if (current != index) images[current],
-    ];
-    _emitImages(remaining, state.visionSupported);
+  Future<void> pickFiles({String text = ''}) async {
+    if (!canAddFiles) return;
+    _update(picking: true);
+    try {
+      final files = [...state.files];
+      var oversized = false;
+      var pickFailed = false;
+      for (final file in await _filePicker.pick()) {
+        if (file == null) {
+          pickFailed = true;
+          continue;
+        }
+        // Reserve the escaped name/MIME before allocating any file bytes.
+        final remaining = _remainingJsonBytes(text, state.images, [
+          for (final picked in files) picked.metadata,
+          MessageFile(name: file.name, mime: file.mime, size: 0),
+        ]);
+        final budget = (remaining ~/ 4) * 3;
+        final limit = file.size ?? budget;
+        if (remaining < 0 || limit > budget) {
+          oversized = true;
+          continue;
+        }
+        try {
+          final bytes = await file.read(limit);
+          if (bytes.length > limit) throw const FileTooLargeException();
+          if (file.size != null && bytes.length != file.size) {
+            throw const FormatException('File changed during selection');
+          }
+          files.add(PickedFile(name: file.name, mime: file.mime, bytes: bytes));
+        } on FileTooLargeException {
+          oversized = true;
+        } on Exception {
+          // A failed read must not discard siblings read before or after it.
+          pickFailed = true;
+        }
+      }
+      _update(files: files);
+      if (oversized) _emitHint(AttachHint.attachmentsTooLarge);
+      if (pickFailed) _emitHint(AttachHint.pickFailed);
+    } on Exception {
+      _update();
+      _emitHint(AttachHint.pickFailed);
+    }
   }
 
-  /// Capture every attached image for dispatch and clear the composer in one
-  /// state transition. Returns an empty list when nothing is attached.
-  List<MessageImage> takeImagesForSend() {
-    if (state is AttachmentPicking) return const [];
-    final attached = state.images;
-    if (attached.isEmpty) return const [];
+  /// Recheck the caption on submit: it may have grown since the pick.
+  bool fitsFrame(String text) =>
+      state.files.isEmpty ||
+      _fits(text, state.images, state.files.map((file) => file.metadata));
+
+  static int _base64Length(int bytes) => ((bytes + 2) ~/ 3) * 4;
+
+  static bool _fits(
+    String text,
+    List<PickedImage> images,
+    Iterable<MessageFile> files,
+  ) => _remainingJsonBytes(text, images, files) >= 0;
+
+  static int _remainingJsonBytes(
+    String text,
+    List<PickedImage> images,
+    Iterable<MessageFile> files,
+  ) {
+    // Count escaped UTF-8 metadata and reserve a cli_<uuid> id and steer field.
+    // Base64 payloads are ASCII and need no JSON escaping or allocation here.
+    final frame = UserMessage(
+      id: 'cli_${'0' * 36}',
+      text: text,
+      streamingBehavior: UserMessageStreamingBehavior.steer,
+      images: [
+        for (final image in images) WireImage(data: '', mime: image.mime),
+      ],
+      files: [
+        for (final file in files)
+          WireFile(name: file.name, mime: file.mime, data: ''),
+      ],
+    );
+    var bytes = utf8.encode(jsonEncode(frame.toJson())).length;
+    for (final image in images) {
+      bytes += _base64Length(image.bytes.length);
+    }
+    for (final file in files) {
+      bytes += _base64Length(file.size);
+    }
+    return (_maxCtBytes ~/ 4) * 3 - bytes;
+  }
+
+  void removeImageAt(int index) {
+    if (state is AttachmentPicking || index < 0 || index >= imageCount) return;
+    _update(images: [...state.images]..removeAt(index));
+  }
+
+  void removeFileAt(int index) {
+    if (state is AttachmentPicking ||
+        index < 0 ||
+        index >= state.files.length) {
+      return;
+    }
+    _update(files: [...state.files]..removeAt(index));
+  }
+
+  ({List<MessageImage> images, List<PickedFile> files}) prepareForSend() {
+    if (state is AttachmentPicking || !state.hasAttachments) {
+      return (images: const [], files: const []);
+    }
+    final files = state.files;
     final images = List<MessageImage>.unmodifiable(
-      attached.map(
+      state.images.map(
         (image) =>
             MessageImage(data: base64Encode(image.bytes), mime: image.mime),
       ),
     );
-    emit(AttachmentEmpty(visionSupported: state.visionSupported));
-    return images;
+    return (images: images, files: files);
   }
 
-  void _emitImages(List<PickedImage> images, bool? visionSupported) {
-    emit(
-      images.isEmpty
-          ? AttachmentEmpty(visionSupported: visionSupported)
-          : AttachmentAttached(
-              images: images,
-              visionSupported: visionSupported,
-            ),
-    );
+  void clearAfterSend() {
+    if (state.hasAttachments && state is! AttachmentPicking) {
+      _update(images: const [], files: const []);
+    }
+  }
+
+  void _update({
+    List<PickedImage>? images,
+    List<PickedFile>? files,
+    bool picking = false,
+    ModelsCatalogue? catalogue,
+  }) {
+    if (_disposed) return;
+    images ??= state.images;
+    files ??= state.files;
+    final vision = catalogue == null
+        ? state.visionSupported
+        : _resolveVision(catalogue);
+    final supported =
+        catalogue?.features.contains('files') ?? state.filesSupported;
+    if (picking) {
+      emit(
+        AttachmentPicking(
+          images: images,
+          files: files,
+          visionSupported: vision,
+          filesSupported: supported,
+        ),
+      );
+    } else if (images.isEmpty && files.isEmpty) {
+      emit(AttachmentEmpty(visionSupported: vision, filesSupported: supported));
+    } else {
+      emit(
+        AttachmentAttached(
+          images: images,
+          files: files,
+          visionSupported: vision,
+          filesSupported: supported,
+        ),
+      );
+    }
   }
 
   void _emitHint(AttachHint hint) {
     if (!_hints.isClosed) _hints.add(hint);
   }
 
-  // ---------------------------------------------------------------------------
-  // Vision tracking
-  // ---------------------------------------------------------------------------
-
-  Future<void> _refreshVision() async {
-    if (_resolvingVision) return;
-    _resolvingVision = true;
+  Future<void> _refreshCapabilities() async {
+    final request = ++_catalogueRequest;
+    if (state.filesSupported) {
+      _update(
+        catalogue: const ModelsCatalogue(models: []),
+        picking: state is AttachmentPicking,
+      );
+    }
+    // A cached room tile can outlive its host. Wait for a fresh announcement
+    // rather than sending list_models to a room that has already ended.
+    if (_actions.activeRoomMeta.live == false) return;
     try {
       final catalogue = await _actions.listModels();
-      _setVision(_resolveVision(catalogue));
-    } catch (_) {
-      // Offline / no catalogue yet → leave vision unknown (don't gate).
-    } finally {
-      _resolvingVision = false;
+      if (request != _catalogueRequest) return;
+      _update(catalogue: catalogue, picking: state is AttachmentPicking);
+    } on ActionFailure {
+      if (request != _catalogueRequest) return;
+      _update(
+        catalogue: const ModelsCatalogue(models: []),
+        picking: state is AttachmentPicking,
+      );
     }
   }
 
@@ -153,24 +290,10 @@ class AttachmentViewModel extends ViewModel<AttachmentState> {
     return null;
   }
 
-  void _setVision(bool? vision) {
-    if (vision == state.visionSupported) return;
-    emit(switch (state) {
-      AttachmentEmpty() => AttachmentEmpty(visionSupported: vision),
-      AttachmentPicking(:final images) => AttachmentPicking(
-        images: images,
-        visionSupported: vision,
-      ),
-      AttachmentAttached(:final images) => AttachmentAttached(
-        images: images,
-        visionSupported: vision,
-      ),
-    });
-  }
-
   @override
   void dispose() {
-    _metaSub?.cancel();
+    _disposed = true;
+    _metaSub.cancel();
     _hints.close();
     super.dispose();
   }

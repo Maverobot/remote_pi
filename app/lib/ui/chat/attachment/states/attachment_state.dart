@@ -1,92 +1,76 @@
+import 'package:app/data/files/file_picker_service.dart';
 import 'package:app/data/images/image_picker_service.dart';
+import 'package:flutter/foundation.dart';
 
-/// Composer attachment state for an ordered image collection.
-///
-/// [visionSupported] is tri-state: `true`/`false` once the model catalogue is
-/// known, `null` while unknown (don't gate yet). Every exposed image list is
-/// immutable so a state emission is a complete snapshot.
 sealed class AttachmentState {
   const AttachmentState({
-    required this.visionSupported,
+    this.visionSupported,
+    this.filesSupported = false,
     this.images = const [],
+    this.files = const [],
   });
 
-  /// Whether the active model accepts images. `null` = not yet known.
+  /// Unknown vision does not block images. Files require explicit host support.
   final bool? visionSupported;
-
+  final bool filesSupported;
   final List<PickedImage> images;
+  final List<PickedFile> files;
 
-  /// Gate the attach affordance only when we *know* vision is unsupported.
   bool get attachBlockedByVision => visionSupported == false;
+  bool get hasAttachments => images.isNotEmpty || files.isNotEmpty;
+
+  @override
+  bool operator ==(Object other) =>
+      other is AttachmentState &&
+      runtimeType == other.runtimeType &&
+      visionSupported == other.visionSupported &&
+      filesSupported == other.filesSupported &&
+      listEquals(images, other.images) &&
+      listEquals(files, other.files);
+
+  @override
+  int get hashCode => Object.hash(
+    runtimeType,
+    visionSupported,
+    filesSupported,
+    Object.hashAll(images),
+    Object.hashAll(files),
+  );
 }
 
-/// No image attached; composer behaves as text/voice.
 final class AttachmentEmpty extends AttachmentState {
-  const AttachmentEmpty({super.visionSupported});
-
-  @override
-  bool operator ==(Object other) =>
-      other is AttachmentEmpty && other.visionSupported == visionSupported;
-
-  @override
-  int get hashCode => visionSupported.hashCode;
+  const AttachmentEmpty({super.visionSupported, super.filesSupported});
 }
 
-/// A pick is in flight. Existing images remain visible and are preserved if
-/// the new pick is cancelled or fails.
+/// The current snapshot stays visible while either picker is open.
 final class AttachmentPicking extends AttachmentState {
-  AttachmentPicking({required List<PickedImage> images, super.visionSupported})
-    : super(images: List.unmodifiable(images));
-
-  @override
-  bool operator ==(Object other) =>
-      other is AttachmentPicking &&
-      _sameImageInstances(other.images, images) &&
-      other.visionSupported == visionSupported;
-
-  @override
-  int get hashCode => Object.hash(
-    Object.hashAll(images.map(identityHashCode)),
-    visionSupported,
-  );
+  AttachmentPicking({
+    required List<PickedImage> images,
+    required List<PickedFile> files,
+    super.visionSupported,
+    super.filesSupported,
+  }) : super(
+         images: List.unmodifiable(images),
+         files: List.unmodifiable(files),
+       );
 }
 
-/// One or more images are attached and previewed in the composer.
 final class AttachmentAttached extends AttachmentState {
-  AttachmentAttached({required List<PickedImage> images, super.visionSupported})
-    : assert(images.isNotEmpty),
-      super(images: List.unmodifiable(images));
-
-  @override
-  bool operator ==(Object other) =>
-      other is AttachmentAttached &&
-      _sameImageInstances(other.images, images) &&
-      other.visionSupported == visionSupported;
-
-  @override
-  int get hashCode => Object.hash(
-    Object.hashAll(images.map(identityHashCode)),
-    visionSupported,
-  );
+  AttachmentAttached({
+    required List<PickedImage> images,
+    required List<PickedFile> files,
+    super.visionSupported,
+    super.filesSupported,
+  }) : assert(images.isNotEmpty || files.isNotEmpty),
+       super(
+         images: List.unmodifiable(images),
+         files: List.unmodifiable(files),
+       );
 }
 
-bool _sameImageInstances(List<PickedImage> left, List<PickedImage> right) {
-  if (identical(left, right)) return true;
-  if (left.length != right.length) return false;
-  for (var index = 0; index < left.length; index++) {
-    if (!identical(left[index], right[index])) return false;
-  }
-  return true;
-}
-
-/// One-shot hints the composer asks the host page to surface.
 enum AttachHint {
-  /// Camera permission denied — guide to system Settings.
   cameraPermissionDenied,
-
-  /// Pick/compress failed for some other reason.
   pickFailed,
-
-  /// The composer reached its hard ten-image limit.
   imageLimitReached,
+  attachmentsTooLarge,
 }

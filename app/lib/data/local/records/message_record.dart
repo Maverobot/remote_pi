@@ -18,6 +18,7 @@ class MessageRecord {
 
   /// Ordered attached images (user messages only).
   final List<MessageImage> images;
+  final List<MessageFile> files;
 
   /// Tool request+result collapsed into one row (tool messages only).
   final ToolEventData? tool;
@@ -42,19 +43,22 @@ class MessageRecord {
     this.text = '',
     this.thinking,
     List<MessageImage> images = const [],
+    List<MessageFile> files = const [],
     this.tool,
     this.askUser,
     required this.ts,
     this.pending = false,
     this.steering = false,
     this.tokensBefore,
-  }) : images = List.unmodifiable(images);
+  }) : images = List.unmodifiable(images),
+       files = List.unmodifiable(files);
 
   MessageRecord copyWith({
     int? seq,
     String? text,
     ThinkingObservation? thinking,
     List<MessageImage>? images,
+    List<MessageFile>? files,
     ToolEventData? tool,
     AskUserPromptData? askUser,
     bool? pending,
@@ -66,6 +70,7 @@ class MessageRecord {
     text: text ?? this.text,
     thinking: thinking ?? this.thinking,
     images: images ?? this.images,
+    files: files ?? this.files,
     tool: tool ?? this.tool,
     askUser: askUser ?? this.askUser,
     ts: ts,
@@ -83,6 +88,16 @@ class MessageRecord {
     if (images.isNotEmpty)
       'images': [
         for (final image in images) {'data': image.data, 'mime': image.mime},
+      ],
+    if (files.isNotEmpty)
+      'files': [
+        for (final file in files)
+          {
+            'name': file.name,
+            'mime': file.mime,
+            'size': file.size,
+            'path': file.path,
+          },
       ],
     if (tool != null) 'tool': tool!.toJson(),
     if (askUser != null) 'ask_user': askUser!.toJson(),
@@ -105,6 +120,20 @@ class MessageRecord {
       text: (j['text'] as String?) ?? '',
       thinking: ThinkingObservation.tryFromJson(j['thinking']),
       images: _imagesFromJson(j),
+      files: [
+        for (final item in j['files'] as List? ?? const [])
+          if (item case {
+            'name': String name,
+            'mime': String mime,
+            'size': int size,
+          })
+            MessageFile(
+              name: name,
+              mime: mime,
+              size: size,
+              path: item['path'] as String? ?? '',
+            ),
+      ],
       tool: toolRaw is Map
           ? ToolEventData.fromJson(toolRaw.cast<String, dynamic>())
           : null,
@@ -125,9 +154,16 @@ class MessageRecord {
         return UserMsg(
           id: id,
           text: text,
-          status: pending ? UserMsgStatus.pending : UserMsgStatus.confirmed,
+          // An old host can echo the text but omit the file refs. Only
+          // optimistic metadata lacks a path, so this survives a DB reload.
+          status: pending
+              ? UserMsgStatus.pending
+              : files.any((file) => file.path.isEmpty)
+              ? UserMsgStatus.failed
+              : UserMsgStatus.confirmed,
           steering: steering,
           images: images,
+          files: files,
         );
       case MsgRole.assistant:
         if (thinking != null) {

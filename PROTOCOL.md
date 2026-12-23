@@ -264,6 +264,7 @@ ou erro posterior fica no log local, sem segunda resposta. Reload não limpa o c
 {
   "type": "models_list",
   "in_reply_to": "<uuid>",
+  "features": ["files"],
   "models": [
     { "id": "claude-opus-4-7", "name": "Claude Opus 4.7", "provider": "anthropic",
       "reasoning": true, "context_window": 200000 }
@@ -320,13 +321,55 @@ O Pi monta o content multimodal do SDK na ordem **imagem(ns) → texto**:
 
 ### Capacidade do modelo
 `WireModel` (em `models_list` / `current`) ganha `vision: boolean`, derivado de
-`Model.input.includes("image")`. O app desabilita o anexo quando o modelo ativo
+`Model.input.includes("image")`. O app desabilita os anexos de imagem quando o modelo ativo
 tem `vision:false`.
 
 ### Transporte
 A imagem vai **inline** na `user_message` (base64), dentro do `ct` atual: no caminho App↔Pi ele pode ser encaminhado sem parse, mas é Base64 de JSON em claro, não ciphertext/E2E, e o operador do relay pode lê-lo. Custo: double-base64 (~+77%),
 aceito nesta fatia por usar imagem comprimida (~150–400 KB). Histórico/
 `session_sync` trafega os bytes (decisão #8). Canal binário fica pra Trilha 2.
+
+---
+
+## Arquivos / files
+
+O app só oferece **File** quando `models_list.features` (lista opcional de
+strings) contém `"files"`. Não depende de `vision`: até imagens escolhidas
+por **File** são arquivos comuns. `queued_message_set` continua só texto.
+
+```jsonc
+// App → Pi: files?: WireFile[]; data é Base64 dos bytes originais.
+{ "type": "user_message", "id": "msg-1", "text": "Veja o log",
+  "files": [{ "name": "build.log", "mime": "text/plain", "data": "QUJD" }] }
+
+// Pi → todos os owners. user_input em session_history usa os mesmos WireFileRef[].
+{ "type": "user_message", "id": "msg-1", "text": "Veja o log",
+  "files": [{ "path": "/abs/path/build.log", "name": "build.log", "mime": "text/plain", "size": 3 }] }
+```
+
+O app limita a estimativa de `ct` a **3,5 MiB** (cerca de **2 MiB** brutos):
+texto, imagens e arquivos compartilham um único JSON, também codificado em
+Base64. **Não há E2E: o operador do relay pode ler o conteúdo dos arquivos.**
+A extensão exige `name`, `mime` e `data` do tipo string, Base64 válido e até
+4 MiB de arquivos decodificados no total. Erro de validação (`attachment_invalid`)
+ou gravação (`attachment_failed`) devolve `error` com `in_reply_to`, sem eco
+nem envio ao agente. Uma gravação parcial é desfeita.
+
+A extensão grava em `~/.pi/remote/uploads/<sessionKey>/<YYYYMMDD-HHMMSS>-<uuid>/`
+(`REMOTE_PI_HOME` substitui `~`; id da sessão do SDK filtrado ou `unknown`).
+Diretórios privados `0700`, arquivos `0600`, nomes saneados sem sobrescrever.
+Não há limpeza automática. O SDK recebe as imagens primeiro, depois o texto
+seguido de uma linha em branco e deste bloco final (sem separador se não há
+texto), com uma linha JSON por arquivo e caminho absoluto:
+
+```text
+[remote-pi attachments] The user attached files from the Remote Pi app. They are saved on this machine; read them with your tools if needed.
+[remote-pi file] {"path":"/abs/path/build.log","name":"build.log","mime":"text/plain","size":3}
+```
+
+O eco e o histórico trazem apenas o texto original e os metadados (`size` em
+bytes), nunca os bytes dos arquivos. Ao reconstruir o histórico, somente um
+bloco final completo e válido é separado de `text`.
 
 ---
 
@@ -372,7 +415,7 @@ relay; restart perde o estado.
   ativa, remove um item, broadcasta `queued_message_state`, faz handoff para o
   SDK, e só então ecoa `user_message` normal para todos os owners.
 - `session_sync`: envia o `queued_message_state` atual antes do histórico.
-- Só texto. `images` seguem apenas no `user_message` imediato.
+- Só texto. `images` e `files` seguem apenas no `user_message` imediato.
 - Filas internas do Pi/TUI não são expostas/editáveis neste MVP: a extension API
   não fornece ids estáveis nem mutação segura dessa fila.
 - Relay inalterado; não há E2E e o operador do relay pode ler o conteúdo atual.

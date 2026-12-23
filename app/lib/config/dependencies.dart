@@ -13,6 +13,7 @@ import 'package:app/data/sync/sync_service.dart';
 import 'package:app/data/transport/channel.dart'; // IChannel
 import 'package:app/data/transport/connection_manager.dart';
 import 'package:app/data/transport/peer_channel.dart';
+import 'package:app/data/files/file_picker_service.dart';
 import 'package:app/data/images/image_picker_service.dart';
 import 'package:app/data/transport/relay_config.dart';
 import 'package:app/data/transport/ws_transport.dart';
@@ -107,6 +108,7 @@ Future<void> setupDependencies() async {
   // Plan 30 — image picker + on-device JPEG compression. Stateless, no
   // dispose hook needed.
   _injector.addOther<IImagePickerService>(() => ImagePickerService());
+  _injector.addOther<IFilePickerService>(() => const FilePickerService());
 
   // Plan 31 — SSOT writer + read-only repos. SyncService is the SINGLE
   // mutator of the message/index/runtime boxes; the read repos only watch.
@@ -177,6 +179,7 @@ Future<void> setupDependencies() async {
     () => AttachmentViewModel(
       _injector.get<IImagePickerService>(),
       _injector.get<IActionsRepository>(),
+      filePicker: _injector.get<IFilePickerService>(),
     ),
   );
 

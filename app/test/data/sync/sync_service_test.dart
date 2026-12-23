@@ -6,6 +6,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:app/data/files/file_picker_service.dart';
 import 'package:app/data/local/boxes.dart';
 import 'package:app/data/local/records/message_record.dart';
 import 'package:app/data/local/records/session_index_record.dart';
@@ -2083,6 +2084,290 @@ void main() {
     },
   );
 
+  final attachment = PickedFile(
+    name: 'build.log',
+    mime: 'text/plain',
+    bytes: Uint8List.fromList([65]),
+  );
+
+  test(
+    'a mismatched transport room rejects the draft before writing',
+    () async {
+      final s = await setup();
+      addTearDown(s.conn.dispose);
+      addTearDown(s.sync.dispose);
+      s.conn.switchRoom('next');
+      expect(s.sync.sendMessage('draft', files: [attachment]), isNull);
+      expect(messages(s.epk), isEmpty);
+      expect(s.sync.debugPendingSendTimerCount, 0);
+      expect(s.ch.sent.whereType<UserMessage>(), isEmpty);
+    },
+  );
+
+  test('a connecting peer coming online during put sends once', () async {
+    final boxes = _ThinkingBlockedBoxes();
+    final ready = Completer<IChannel>();
+    final conn = ConnectionManager(
+      factory: (_, _) => ready.future,
+      storage: _FakeStorage(),
+    );
+    final sync = SyncService(conn, boxes);
+    addTearDown(conn.dispose);
+    addTearDown(sync.dispose);
+    const peer = PeerRecord(
+      remoteEpk: 'offline_to_online',
+      sessionName: 'Pi',
+      relayUrl: 'ws://localhost',
+      pairedAt: '2026-01-01T00:00:00Z',
+    );
+    await sync.activate(peer.remoteEpk, 'main');
+    expect(sync.sendMessage('unbound'), isNull);
+    final connecting = conn.connectTo(peer);
+    expect(conn.channel, isNull);
+    boxes.blockNextPut();
+    final sending = sync.sendMessage('hello');
+    expect(sending, isNotNull);
+    await boxes.putStarted!.future;
+    final channel = _FakeChannel();
+    ready.complete(channel);
+    await connecting;
+    boxes.putRelease!.complete();
+    await sending;
+    expect(
+      channel.sent.whereType<UserMessage>().single.id,
+      messages(peer.remoteEpk).single.id,
+    );
+  });
+
+  for (final changePeer in [false, true]) {
+    test('channel replacement during put: changePeer=$changePeer', () async {
+      final boxes = _ThinkingBlockedBoxes();
+      final s = await setup(localBoxes: boxes);
+      addTearDown(s.conn.dispose);
+      addTearDown(s.sync.dispose);
+      boxes.blockNextPut();
+      final sending = s.sync.sendMessage('private', files: [attachment]);
+      await boxes.putStarted!.future;
+      final replacement = _FakeChannel();
+      s.conn.adopt(
+        replacement,
+        changePeer
+            ? const PeerRecord(
+                remoteEpk: 'different',
+                sessionName: 'Other',
+                relayUrl: 'ws://localhost',
+                pairedAt: '2026-01-01T00:00:00Z',
+              )
+            : s.conn.activePeer!,
+      );
+      boxes.putRelease!.complete();
+      await sending;
+      expect(s.ch.sent.whereType<UserMessage>(), isEmpty);
+      final sent = replacement.sent.whereType<UserMessage>();
+      if (changePeer) {
+        expect(sent, isEmpty);
+        expect(s.sync.isWorking, isFalse);
+      } else {
+        expect(replacement.activeRoom, 'main');
+        expect(sent.single.id, messages(s.epk).single.id);
+        expect(sent.single.files.single.name, attachment.name);
+      }
+    });
+  }
+
+  for (final restart in ['new startedAt', 'new live token']) {
+    test('room incarnation change ($restart) blocks only files', () async {
+      final boxes = _ThinkingBlockedBoxes();
+      final s = await setup(localBoxes: boxes);
+      addTearDown(s.conn.dispose);
+      addTearDown(s.sync.dispose);
+      var start = 1;
+      Future<void> announce() async {
+        s.ch.pushControl(
+          RoomAnnounced(peer: s.epk, roomId: 'main', startedAt: start),
+        );
+        await _settle();
+      }
+
+      await announce();
+      for (final kind in ['file', 'text', 'image']) {
+        boxes.blockNextPut();
+        final sending = s.sync.sendMessage(
+          kind,
+          files: [if (kind == 'file') attachment],
+          images: [
+            if (kind == 'image')
+              const MessageImage(data: 'QQ==', mime: 'image/png'),
+          ],
+        );
+        await boxes.putStarted!.future;
+        if (restart == 'new live token') {
+          s.ch.pushControl(RoomEnded(peer: s.epk, roomId: 'main', sinceTs: 2));
+        } else {
+          start++;
+        }
+        await announce();
+        boxes.putRelease!.complete();
+        await sending;
+        if (kind == 'file') {
+          expect(s.ch.sent.whereType<UserMessage>(), isEmpty);
+          final row = messages(s.epk).single.toChatMessage() as UserMsg;
+          expect(row.status, UserMsgStatus.failed);
+          expect(row.files.single.name, attachment.name);
+          expect(s.sync.debugPendingSendTimerCount, 0);
+          expect(s.sync.isWorking, isFalse);
+          expect(s.sync.streaming, isNull);
+        }
+      }
+      expect(s.ch.sent.whereType<UserMessage>().map((m) => m.text), [
+        'text',
+        'image',
+      ]);
+    });
+  }
+
+  test('room switch during the optimistic put never reroutes a send', () async {
+    final boxes = _ThinkingBlockedBoxes();
+    final s = await setup(localBoxes: boxes);
+    addTearDown(s.conn.dispose);
+    addTearDown(s.sync.dispose);
+    boxes.blockNextPut();
+    final sending = s.sync.sendMessage('private', files: [attachment]);
+    await boxes.putStarted!.future;
+    s.conn.switchRoom('other');
+    final switching = s.sync.activate(s.epk, 'other');
+    boxes.putRelease!.complete();
+    await sending;
+    await switching;
+    expect(s.ch.sent.whereType<UserMessage>(), isEmpty);
+    expect(messages(s.epk, 'other'), isEmpty);
+    expect(s.sync.isWorking, isFalse);
+    expect(s.sync.debugPendingSendTimerCount, 0);
+    expect(messages(s.epk).single.pending, isTrue);
+    await s.sync.activate(s.epk, 'main');
+    expect(s.sync.debugPendingSendTimerCount, 1);
+  });
+
+  // Error handling queues several DB writes. Wait for the actual error row
+  // as well as the chunk-flush window, not a race against disk latency.
+  Future<BoxEvent> nextErrorRow(String epk) => LocalBoxes()
+      .openMsgsBox(epk, 'main')
+      .watch()
+      .firstWhere(
+        (event) => event.value is Map && event.value['role'] == 'assistant',
+      )
+      .timeout(const Duration(seconds: 2));
+
+  for (final code in ['attachment_invalid', 'attachment_failed']) {
+    test('$code for a file steer preserves the running turn', () async {
+      final s = await setup();
+      addTearDown(s.conn.dispose);
+      addTearDown(s.sync.dispose);
+      s.ch.push(UserInput(id: 'active', text: 'primary'));
+      s.ch.push(AgentChunk(inReplyTo: 'active', delta: 'before'));
+      await _settle();
+      const steer = UserMessageStreamingBehavior.steer;
+      await s.sync.sendMessage('keep', streamingBehavior: steer);
+      final keep = s.ch.sent.whereType<UserMessage>().single;
+      s.ch.push(UserInput(id: keep.id, text: 'keep', streamingBehavior: steer));
+      await s.sync.sendMessage(
+        '',
+        files: [attachment],
+        streamingBehavior: steer,
+      );
+      final rejected = s.ch.sent.whereType<UserMessage>().last;
+      final errorRow = nextErrorRow(s.epk);
+      s.ch.push(AgentChunk(inReplyTo: 'active', delta: ' after'));
+      s.ch.push(
+        ErrorMessage(inReplyTo: rejected.id, code: code, message: 'refused'),
+      );
+      await errorRow;
+      await _settle();
+      expect(s.sync.debugPendingSendTimerCount, 0);
+      expect(s.sync.workingReplyTo, 'active');
+      expect(s.sync.isWorking, isTrue);
+      expect(s.sync.streaming?.buffer, 'before after');
+      final rows = messages(s.epk);
+      expect(rows.any((r) => r.id == rejected.id), isFalse);
+      expect(rows.singleWhere((r) => r.id == keep.id).steering, isTrue);
+      expect(rows.last.text, contains('$code: refused'));
+    });
+  }
+
+  test(
+    'echo without file refs shows failed files, not a confirmed upload',
+    () async {
+      final s = await setup();
+      addTearDown(s.conn.dispose);
+      addTearDown(s.sync.dispose);
+      await s.sync.sendMessage('caption', files: [attachment]);
+      final sent = s.ch.sent.whereType<UserMessage>().single;
+      s.ch.push(UserInput(id: sent.id, text: 'caption'));
+      await _settle();
+      final row = messages(s.epk).single.toChatMessage() as UserMsg;
+      expect(row.status, UserMsgStatus.failed);
+      expect(row.files.single, attachment.metadata);
+      expect(s.sync.debugPendingSendTimerCount, 0);
+    },
+  );
+
+  test(
+    'file metadata survives pending, echo, foreign input and history',
+    () async {
+      final s = await setup();
+      addTearDown(s.conn.dispose);
+      addTearDown(s.sync.dispose);
+      final file = PickedFile(
+        name: 'a.log',
+        mime: 'text/plain',
+        bytes: Uint8List.fromList([65]),
+      );
+      await s.sync.sendMessage('', files: [file]);
+      await _settle();
+      final sent = s.ch.sent.whereType<UserMessage>().single;
+      expect(sent.files.single.data, 'QQ==');
+      final pending = messages(s.epk).single;
+      expect(pending.pending, isTrue);
+      expect(pending.files.single, file.metadata);
+      expect(pending.files.single.path, isEmpty);
+      expect(pending.toJson()['files'], [
+        {'name': 'a.log', 'mime': 'text/plain', 'size': 1, 'path': ''},
+      ]);
+      expect(
+        MessageRecord.fromJson(pending.toJson()..remove('files')).files,
+        isEmpty,
+      );
+
+      const ref = WireFileRef(
+        name: 'a.log',
+        mime: 'text/plain',
+        size: 1,
+        path: '/tmp/a.log',
+      );
+      s.ch.push(UserInput(id: sent.id, text: '', files: const [ref]));
+      await _settle();
+      final confirmed = messages(s.epk).single;
+      expect(confirmed.pending, isFalse);
+      expect((confirmed.toChatMessage() as UserMsg).files.single, ref);
+      s.ch.push(UserInput(id: 'other', text: 'foreign', files: const [ref]));
+      await _settle();
+      expect(messages(s.epk).last.files.single, ref);
+      s.ch.push(
+        SessionHistory(
+          inReplyTo: 'files-history',
+          sessionStartedAt: 0,
+          eos: true,
+          events: const [
+            UserInputEvt(ts: 1, id: 'replay', text: '', files: [ref]),
+          ],
+        ),
+      );
+      await _settle();
+      expect(messages(s.epk).single.id, 'replay');
+      expect(messages(s.epk).single.files.single, ref);
+    },
+  );
+
   test(
     'multi-image steer keeps image order and preserves the active turn target',
     () async {
@@ -2435,6 +2720,7 @@ void main() {
       final s = await setup();
       s.ch.push(UserInput(id: 'u1', text: 'hi'));
       await _settle();
+      final errorRow = nextErrorRow(s.epk);
       s.ch.push(AgentChunk(inReplyTo: 'u1', delta: 'partial'));
       s.ch.push(
         ErrorMessage(
@@ -2443,6 +2729,7 @@ void main() {
           message: 'No active Pi context to abort',
         ),
       );
+      await errorRow;
       await _settle();
 
       expect(s.sync.streaming, isNull);
@@ -3269,14 +3556,21 @@ void main() {
     );
 
     test('(d) an offline (held-pending) send is reaped too', () async {
-      // No channel ever adopted → sendMessage takes the offline path. Decision:
-      // held-pending is reaped 20s after its ts as well (nothing spins forever).
+      // A retrying transport still has a logical destination but no channel.
       final conn = ConnectionManager(
-        factory: (_, _) async => _FakeChannel(),
+        factory: (_, _) async => throw const SocketException('offline'),
         storage: _FakeStorage(),
       );
       final sync = SyncService(conn, LocalBoxes(), pendingSendTimeout: short);
       final epk = 'epk_offline_${++_counter}';
+      await conn.connectTo(
+        PeerRecord(
+          remoteEpk: epk,
+          sessionName: 'Pi',
+          relayUrl: 'ws://localhost',
+          pairedAt: '2026-01-01T00:00:00Z',
+        ),
+      );
       await sync.activate(epk, 'main');
       await _settle();
 
@@ -3342,6 +3636,32 @@ void main() {
           isEmpty,
           reason: 'stale pending reaped on return',
         );
+        s.conn.dispose();
+        s.sync.dispose();
+      },
+    );
+
+    test(
+      '(f) a timer firing on a row that is no longer pending keeps the row',
+      () async {
+        final s = await setup(pendingSendTimeout: short);
+        await s.sync.sendMessage('hi');
+        await _settle();
+        expect(s.sync.debugPendingSendTimerCount, 1);
+
+        // The row settles without an echo (e.g. marked "files not
+        // delivered") while its timer is still armed.
+        final box = await LocalBoxes().msgsBox(s.epk, 'main');
+        final key = box.keys.single;
+        final settled = MessageRecord.fromJson(
+          (box.get(key) as Map).cast<String, dynamic>(),
+        ).copyWith(pending: false);
+        await box.put(key, settled.toJson());
+
+        await Future<void>.delayed(const Duration(milliseconds: 140));
+        await _settle();
+        expect(messages(s.epk), hasLength(1), reason: 'settled row kept');
+        expect(messages(s.epk).single.pending, isFalse);
         s.conn.dispose();
         s.sync.dispose();
       },

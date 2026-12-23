@@ -287,6 +287,7 @@ export async function handleListModels(
     const current = ctx?.getModel?.();
     sender.send({
       type: "models_list",
+      features: ["files"],
       in_reply_to: msg.id,
       models,
       current: current ? wireFromModel(current) : undefined,

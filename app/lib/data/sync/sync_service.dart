@@ -12,6 +12,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
+import 'package:app/data/files/file_picker_service.dart';
 import 'package:app/data/local/boxes.dart';
 import 'package:app/data/local/records/message_record.dart';
 import 'package:app/data/local/records/runtime_record.dart';
@@ -228,49 +229,85 @@ class SyncService extends Service {
     }
   }
 
-  Future<void> sendMessage(
+  bool _transportTargets(String epk, String room) =>
+      _conn.activePeer?.remoteEpk == epk && _conn.activeRoomId == room;
+
+  (int?, Object?) _roomIncarnation(String epk, String room) {
+    final active = _conn
+        .roomsFor(epk)
+        .where((r) => r.roomId == room)
+        .firstOrNull;
+    return (active?.startedAt, _conn.roomLiveToken(epk, room));
+  }
+
+  /// Null rejects the draft synchronously. A non-null future is the accepted
+  /// send, so the composer can clear immediately without waiting on storage.
+  Future<void>? sendMessage(
     String text, {
     List<MessageImage> images = const [],
+    List<PickedFile> files = const [],
     UserMessageStreamingBehavior? streamingBehavior,
-  }) async {
+  }) {
     if (images.length > 10) {
       throw ArgumentError.value(images.length, 'images', 'maximum is 10');
     }
-    final immutableImages = List<MessageImage>.unmodifiable(images);
     final epk = _activeEpk;
+    final room = _activeRoomId;
+    if (_disposed || epk == null || !_transportTargets(epk, room)) return null;
+    return _sendToRoom(
+      epk,
+      room,
+      text,
+      List<MessageImage>.unmodifiable(images),
+      List<PickedFile>.unmodifiable(files),
+      streamingBehavior,
+    );
+  }
+
+  Future<void> _sendToRoom(
+    String epk,
+    String room,
+    String text,
+    List<MessageImage> immutableImages,
+    List<PickedFile> immutableFiles,
+    UserMessageStreamingBehavior? streamingBehavior,
+  ) async {
+    final incarnation = immutableFiles.isEmpty
+        ? null
+        : _roomIncarnation(epk, room);
     final id = _newId();
     final now = DateTime.now();
     final isSteer = streamingBehavior == UserMessageStreamingBehavior.steer;
-    // Optimistic pending row (#defaults: optimistic + dedupe by id).
-    if (epk != null) {
-      await _upsert(
-        MsgRole.user,
-        id,
-        (seq, _) => MessageRecord(
-          id: id,
-          seq: seq,
-          role: MsgRole.user,
-          text: text,
-          images: immutableImages,
-          ts: now,
-          pending: true,
-          steering: isSteer,
-        ),
-      );
-      if (!isSteer) {
-        _setWorking(
-          true,
-          preview: _preview(text, immutableImages),
-          replyTo: id,
-        );
-      }
-      // Arm the no-echo backstop for this row. The timeout is keyed off the
-      // row's `ts`, NOT online-ness: an offline "held pending" send is reaped
-      // 20s after its ts too, and ANY pending row is re-armed on session load
-      // (see _loadIndex). So a quick session-switch or an app restart still
-      // reaps a stale bubble instead of letting it spin "sending…" forever.
+    MessageRecord row(int seq, {required bool pending}) => MessageRecord(
+      id: id,
+      seq: seq,
+      role: MsgRole.user,
+      text: text,
+      images: immutableImages,
+      files: [for (final file in immutableFiles) file.metadata],
+      ts: now,
+      pending: pending,
+      steering: pending && isSteer,
+    );
+    await _upsert(MsgRole.user, id, (seq, _) => row(seq, pending: true));
+    // Never arm a timer or seed a turn in another room. The original room's
+    // reaper picks up its pending row on the next load.
+    if (_disposed || _activeEpk != epk || _activeRoomId != room) return;
+    if (!_transportTargets(epk, room)) {
       _armSendTimeout(id, now);
+      return;
     }
+    // File support belonged to the old room instance. A non-pending row
+    // with pathless metadata renders as files not delivered.
+    if (incarnation != null && incarnation != _roomIncarnation(epk, room)) {
+      await _upsert(MsgRole.user, id, (seq, _) => row(seq, pending: false));
+      return;
+    }
+    _armSendTimeout(id, now);
+    if (!isSteer) {
+      _setWorking(true, preview: _preview(text, immutableImages), replyTo: id);
+    }
+    // A reconnect may have replaced the channel during the optimistic write.
     final ch = _conn.channel;
     if (ch == null) {
       debugPrint(
@@ -294,6 +331,14 @@ class SyncService extends Service {
         id: id,
         text: text,
         streamingBehavior: streamingBehavior,
+        files: [
+          for (final file in immutableFiles)
+            WireFile(
+              name: file.name,
+              mime: file.mime,
+              data: base64Encode(file.bytes),
+            ),
+        ],
         images: immutableImages.isEmpty
             ? null
             : [
@@ -321,8 +366,10 @@ class SyncService extends Service {
   /// silently and unwind only the turn state that belongs to THIS `id`.
   void _onSendTimeout(String id) {
     _pendingSendTimers.remove(id);
+    // Only reap a row that is still pending: a row already settled (e.g.
+    // marked "files not delivered") must survive a timer re-armed on load.
     // ignore: discarded_futures
-    _removeById(id);
+    _removePendingById(id);
     // Clear the thinking cursor only if it's seeded for this message.
     if (_streaming?.inReplyTo == id) _emitStreaming(null);
     // Clear working ONLY if this id owns it — never knock down a turn that a
@@ -797,6 +844,7 @@ class SyncService extends Service {
         :final id,
         :final text,
         :final images,
+        :final files,
         :final streamingBehavior,
       ):
         // Echo dedupes against the optimistic row (same id): confirm it
@@ -815,12 +863,16 @@ class SyncService extends Service {
           MsgRole.user,
           id,
           (seq, existing) => existing != null
-              ? existing.copyWith(pending: false)
+              ? existing.copyWith(
+                  pending: false,
+                  files: files.isEmpty ? null : files,
+                )
               : MessageRecord(
                   id: id,
                   seq: seq,
                   role: MsgRole.user,
                   text: text,
+                  files: files,
                   images: [
                     for (final image in images)
                       MessageImage(data: image.data, mime: image.mime),
@@ -921,16 +973,26 @@ class SyncService extends Service {
         _receiveThinkingHistory(msg);
 
       case ErrorMessage(:final code, :final message):
-        _interruptThinking(runId: msg.inReplyTo ?? _workingReplyTo);
-        if (code.contains('unknown_peer')) {
-          if (!_eventController.isClosed) {
-            _eventController.add(const PairingRevoked());
+        final id = msg.inReplyTo;
+        if (id != null &&
+            (code == 'attachment_invalid' || code == 'attachment_failed')) {
+          // A rejected steer never entered the running turn.
+          _pendingSendTimers.remove(id)?.cancel();
+          unawaited(_removePendingById(id));
+          if (_streaming?.inReplyTo == id) _emitStreaming(null);
+          if (_workingReplyTo == id) _setWorking(false);
+        } else {
+          _interruptThinking(runId: id ?? _workingReplyTo);
+          if (code.contains('unknown_peer')) {
+            if (!_eventController.isClosed) {
+              _eventController.add(const PairingRevoked());
+            }
+            break;
           }
-          break;
+          _discardStreamingState();
+          _clearSteeringLabels();
+          _setWorking(false);
         }
-        _discardStreamingState();
-        _clearSteeringLabels();
-        _setWorking(false);
         // ignore: discarded_futures
         _upsert(
           MsgRole.assistant,
@@ -1463,13 +1525,14 @@ class SyncService extends Service {
       if (eventIndex == events.length) break;
       final e = events[eventIndex];
       switch (e) {
-        case UserInputEvt(:final id, :final text, :final images):
+        case UserInputEvt(:final id, :final text, :final images, :final files):
           out.add(
             MessageRecord(
               id: id,
               seq: seq++,
               role: MsgRole.user,
               text: text,
+              files: files,
               images: [
                 for (final image in images)
                   MessageImage(data: image.data, mime: image.mime),
@@ -1805,20 +1868,6 @@ class SyncService extends Service {
         final seq = _nextSeq++;
         await box.put(seq, build(seq, null).toJson());
         _idToSeq[mapKey] = seq;
-      }
-    });
-  }
-
-  Future<void> _removeById(String id) {
-    final epk = _activeEpk;
-    if (epk == null) return Future<void>.value();
-    final room = _activeRoomId;
-    return _enqueue(() async {
-      if (_activeEpk != epk || _activeRoomId != room) return;
-      final box = await _boxes.msgsBox(epk, room);
-      for (final role in MsgRole.values) {
-        final seq = _idToSeq.remove(_key(role, id));
-        if (seq != null) await box.delete(seq);
       }
     });
   }

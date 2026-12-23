@@ -1,5 +1,6 @@
 import 'package:app/domain/session_state.dart';
 import 'package:app/ui/chat/widgets/agent_markdown.dart';
+import 'package:app/ui/chat/widgets/file_chip.dart';
 import 'package:app/ui/chat/widgets/image_bubble.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:flutter/material.dart';
@@ -34,41 +35,52 @@ class UserBubble extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
-            Opacity(
-              opacity: isPending ? 0.6 : 1.0,
-              child: images.isNotEmpty
-                  ? ImageBubble(
-                      images: images,
-                      caption: message.text,
-                      isFailed: isFailed,
-                    )
-                  : Container(
-                      decoration: BoxDecoration(
-                        color: colors.userBubble,
-                        borderRadius: BorderRadius.circular(12),
-                        border: isFailed
-                            ? Border.all(color: colors.error, width: 1)
-                            : null,
+            if (images.isNotEmpty ||
+                message.text.isNotEmpty ||
+                message.files.isEmpty)
+              Opacity(
+                opacity: isPending ? 0.6 : 1.0,
+                child: images.isNotEmpty
+                    ? ImageBubble(
+                        images: images,
+                        caption: message.text,
+                        isFailed: isFailed,
+                      )
+                    : Container(
+                        decoration: BoxDecoration(
+                          color: colors.userBubble,
+                          borderRadius: BorderRadius.circular(12),
+                          border: isFailed
+                              ? Border.all(color: colors.error, width: 1)
+                              : null,
+                        ),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 13,
+                          vertical: 10,
+                        ),
+                        // Selectable so the user can copy their own message (the
+                        // agent reply is already selectable via AgentMarkdown).
+                        child: SelectableText(
+                          message.text,
+                          style: typo.sansBody.copyWith(color: colors.text),
+                        ),
                       ),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 13,
-                        vertical: 10,
-                      ),
-                      // Selectable so the user can copy their own message (the
-                      // agent reply is already selectable via AgentMarkdown).
-                      child: SelectableText(
-                        message.text,
-                        style: typo.sansBody.copyWith(color: colors.text),
-                      ),
-                    ),
-            ),
+              ),
+            for (final file in message.files)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Opacity(
+                  opacity: isPending ? 0.6 : 1.0,
+                  child: FileChip(file),
+                ),
+              ),
             if (isPending || isSteering || isFailed)
               Padding(
                 padding: const EdgeInsets.only(top: 4, right: 4),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    if (isPending || isSteering) ...[
+                    if (!isFailed) ...[
                       SizedBox(
                         width: 10,
                         height: 10,
@@ -93,7 +105,9 @@ class UserBubble extends StatelessWidget {
                       ),
                       const SizedBox(width: 4),
                       Text(
-                        'not delivered',
+                        message.files.isEmpty
+                            ? 'not delivered'
+                            : 'files not delivered',
                         style: typo.sansBody.copyWith(
                           color: colors.error,
                           fontSize: 11,

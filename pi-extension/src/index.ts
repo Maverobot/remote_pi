@@ -32,6 +32,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
+import { appendAttachments, InvalidAttachment, parseAttachments, saveAttachments, type SavedAttachments } from "./file_attachments.js";
 import { HOST_PI_VERSION, supportsSessionControlDispatch } from "./host_version.js";
 import { ThinkingCapture, ThinkingPayloadTooLarge, thinkingFrame, checkedThinkingFrame } from "./thinking_capture.js";
 import type {
@@ -69,6 +70,7 @@ import type {
   SessionHistoryEvent,
   ThinkingLevel,
   WireImage,
+  WireFileRef,
   QueuedMessageItem,
 } from "./protocol/types.js";
 import { RelayClient, RoomAlreadyOpenError } from "./transport/relay_client.js";
@@ -708,21 +710,23 @@ function _filterInternalMessagesFromContext<T>(messages: T[] | undefined): T[] {
 
 function _contentFromUserMessage(
   msg: ClientUserMessage,
+  text: string,
 ): Parameters<ExtensionAPI["sendUserMessage"]>[0] {
   return msg.images && msg.images.length > 0
     ? [
         ...msg.images.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mime })),
-        { type: "text" as const, text: msg.text },
+        { type: "text" as const, text },
       ]
-    : msg.text;
+    : text;
 }
 
-function _echoUserMessage(msg: ClientUserMessage, forceSteer = false): void {
+function _echoUserMessage(msg: ClientUserMessage, forceSteer = false, files: WireFileRef[] = []): void {
   _broadcastToActive({
     type: "user_message",
     id: msg.id,
     text: msg.text,
     ...(msg.images && msg.images.length > 0 ? { images: msg.images } : {}),
+    ...(files.length > 0 ? { files } : {}),
     ...(forceSteer || msg.streaming_behavior === "steer"
       ? { streaming_behavior: "steer" as const }
       : {}),
@@ -733,6 +737,7 @@ async function _deliverImageUserMessage(
   sender: PlainPeerChannel,
   msg: ClientUserMessage,
   shouldSteer: boolean,
+  batch?: SavedAttachments,
 ): Promise<void> {
   const previewDelivery: ReceivedImagePreviewDelivery =
     shouldSteer || _currentTurnId !== null || _myRoomMeta?.working === true
@@ -746,25 +751,35 @@ async function _deliverImageUserMessage(
       console.error(`[remote-pi] failed emitting image preview id=${msg.id}: ${detail}`);
     }
   };
-  if (previewDelivery === "immediate") {
-    await emitPreview();
-  } else {
-    void emitPreview().finally(() => {
-      if (!_shouldDeferReceivedImagePreview()) _flushPendingReceivedImagePreviews();
-    });
+  // Even an empty preview await would let a following text message overtake us.
+  if (msg.images?.length) {
+    if (previewDelivery === "immediate") {
+      await emitPreview();
+    } else {
+      void emitPreview().finally(() => {
+        if (!_shouldDeferReceivedImagePreview()) _flushPendingReceivedImagePreviews();
+      });
+    }
   }
+  const files = batch?.files ?? [];
 
   const previousTurnId = _currentTurnId;
   const seededTurnId = !shouldSteer || _currentTurnId === null;
   if (seededTurnId) _currentTurnId = msg.id;
 
+  const text = appendAttachments(msg.text, files);
   const wake = _wakeAgent(
-    _contentFromUserMessage(msg),
+    _contentFromUserMessage(msg, text),
     `app user_message id=${msg.id} (+${msg.images?.length ?? 0} image)`,
     "steer",
   );
   if (!wake.ok) {
     if (seededTurnId) _currentTurnId = previousTurnId;
+    try {
+      batch?.rollback();
+    } catch (error) {
+      console.error(`[remote-pi] failed rolling back attachments id=${msg.id}`, error);
+    }
     sender.send({
       type: "error",
       code: "internal_error",
@@ -774,8 +789,8 @@ async function _deliverImageUserMessage(
     return;
   }
 
-  if (shouldSteer) _trackPendingSteer(msg.id, msg.text);
-  _echoUserMessage(msg, shouldSteer);
+  if (shouldSteer) _trackPendingSteer(msg.id, text);
+  _echoUserMessage(msg, shouldSteer, files);
 }
 
 // ── Cross-PC mesh wiring (plan/25 Wave B/C) ───────────────────────────────────
@@ -5093,7 +5108,7 @@ function _abortCurrentTurn(
 export function _routeClientMessageFrom(
   sender: PlainPeerChannel,
   msg: ClientMessage,
-  ctx: Pick<ExtensionContext, "abort">,
+  ctx: Pick<ExtensionContext, "abort"> & Partial<Pick<ExtensionContext, "sessionManager">>,
 ): void {
   // session_sync has its own internal guards — handle before the strict
   // pi-binding guard so a missing _pi doesn't drop the reply.
@@ -5167,10 +5182,27 @@ export function _routeClientMessageFrom(
       // room is already working. Tell the SDK this is steering; otherwise it
       // rejects the message as a normal busy prompt. Seed a fallback id so
       // later chunks/done have a target instead of being dropped.
-      if (msg.images && msg.images.length > 0) {
-        void _deliverImageUserMessage(sender, msg, shouldSteer).catch((error) => {
+      let batch: SavedAttachments | undefined;
+      if (msg.files !== undefined) {
+        let sessionId: string | undefined;
+        try { sessionId = ctx.sessionManager?.getSessionId(); } catch { /* stale SDK context */ }
+        try {
+          batch = saveAttachments(msg.files, sessionId);
+        } catch (error) {
+          const invalid = error instanceof InvalidAttachment;
+          sender.send({
+            type: "error",
+            code: invalid ? "attachment_invalid" : "attachment_failed",
+            in_reply_to: msg.id,
+            message: invalid ? "Invalid or oversized file attachment" : "Could not save file attachments",
+          });
+          break;
+        }
+      }
+      if (batch || (msg.images && msg.images.length > 0)) {
+        void _deliverImageUserMessage(sender, msg, shouldSteer, batch).catch((error) => {
           const detail = error instanceof Error ? error.message : String(error);
-          console.error(`[remote-pi] failed delivering image message id=${msg.id}: ${detail}`);
+          console.error(`[remote-pi] failed delivering attachment message id=${msg.id}: ${detail}`);
         });
         break;
       }
@@ -5669,7 +5701,7 @@ export function _mapAgentMessagesToEvents(
         ts,
         type: "user_input",
         id,
-        text: _stringifyContent(m.content),
+        ...parseAttachments(_stringifyContent(m.content)),
       };
       if (images.length > 0) ev.images = images;
       events.push(ev);

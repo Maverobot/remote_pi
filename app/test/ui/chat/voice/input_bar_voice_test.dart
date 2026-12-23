@@ -70,7 +70,7 @@ void main() {
           body: Align(
             alignment: Alignment.bottomCenter,
             child: InputBar(
-              onSend: (_) {},
+              onSend: (_) => true,
               voice: vm,
               onVoiceHint: hints.add,
               onVoiceFailure: failures.add,

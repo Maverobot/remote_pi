@@ -7,11 +7,15 @@
 import 'dart:async';
 
 import 'package:app/data/actions/actions_repository.dart';
+import 'package:app/data/images/image_picker_service.dart';
 import 'package:app/data/transport/channel.dart';
 import 'package:app/data/transport/connection_manager.dart';
 import 'package:app/pairing/storage.dart';
 import 'package:app/protocol/protocol.dart';
+import 'package:app/ui/chat/attachment/viewmodels/attachment_viewmodel.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+class _UnusedPicker extends Fake implements IImagePickerService {}
 
 class _FakeChannel implements IChannel, IControlLink {
   final _ctrl = StreamController<ServerMessage>.broadcast();
@@ -215,11 +219,13 @@ void main() {
           inReplyTo: sent.id,
           models: const [opus, sonnet],
           current: opus,
+          features: const ['files'],
         ),
       );
       final result = await future;
       expect(result.models, [opus, sonnet]);
       expect(result.current, opus);
+      expect(result.features, ['files']);
       s.cm.dispose();
     });
 
@@ -265,6 +271,88 @@ void main() {
       await secondFuture;
       s.cm.dispose();
     });
+
+    for (final replacement in ['new startedAt', 'end and return']) {
+      test(
+        'files capability resets on $replacement with the same model',
+        () async {
+          final s = await _setup();
+          addTearDown(s.cm.dispose);
+          addTearDown(s.repo.dispose);
+          RoomAnnounced announce(int startedAt) => RoomAnnounced(
+            peer: 'epk_actions',
+            roomId: 'main',
+            startedAt: startedAt,
+            model: 'M',
+          );
+          final announced = s.repo.activeRoomMetaStream.firstWhere(
+            (meta) => meta.model == 'M',
+          );
+          s.ch.pushControl(announce(1));
+          await announced;
+          final vm = AttachmentViewModel(_UnusedPicker(), s.repo);
+          addTearDown(vm.dispose);
+          final first = s.ch.sent.whereType<ListModels>().single;
+          s.ch.push(
+            ModelsList(
+              inReplyTo: first.id,
+              models: const [],
+              features: const ['files'],
+            ),
+          );
+          await Future<void>.delayed(Duration.zero);
+          expect(vm.canAddFiles, isTrue);
+
+          final roomsChanged = s.cm.roomsStream.first;
+          if (replacement == 'end and return') {
+            // Both frames can land inside one roomsStream debounce window.
+            s.ch.pushControl(
+              const RoomEnded(peer: 'epk_actions', roomId: 'main', sinceTs: 2),
+            );
+            s.ch.pushControl(announce(1));
+          } else {
+            s.ch.pushControl(announce(2));
+          }
+          await roomsChanged;
+          await Future<void>.delayed(Duration.zero);
+          expect(vm.canAddFiles, isFalse);
+          final second = s.ch.sent.whereType<ListModels>().last;
+          expect(second.id, isNot(first.id));
+          s.ch.push(ModelsList(inReplyTo: second.id, models: const []));
+          await Future<void>.delayed(Duration.zero);
+          expect((await s.repo.listModels()).features, isEmpty);
+          expect(vm.canAddFiles, isFalse);
+        },
+      );
+    }
+
+    test(
+      'an explicit models refresh can revoke files for an open composer',
+      () async {
+        final s = await _setup();
+        addTearDown(s.cm.dispose);
+        addTearDown(s.repo.dispose);
+        final vm = AttachmentViewModel(_UnusedPicker(), s.repo);
+        addTearDown(vm.dispose);
+        final first = s.ch.sent.whereType<ListModels>().single;
+        s.ch.push(
+          ModelsList(
+            inReplyTo: first.id,
+            models: const [],
+            features: const ['files'],
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(vm.canAddFiles, isTrue);
+        final refresh = s.repo.listModels(forceRefresh: true);
+        final second = s.ch.sent.whereType<ListModels>().last;
+        s.ch.push(ModelsList(inReplyTo: second.id, models: const []));
+        await refresh;
+        await Future<void>.delayed(Duration.zero);
+        expect(vm.canAddFiles, isFalse);
+        expect(s.ch.sent.whereType<ListModels>(), hasLength(2));
+      },
+    );
 
     test('setModel invalidates the models cache', () async {
       final s = await _setup();

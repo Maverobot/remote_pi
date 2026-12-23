@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:app/data/images/image_picker_service.dart';
 import 'package:app/domain/session_state.dart';
@@ -7,10 +8,13 @@ import 'package:app/ui/chat/attachment/viewmodels/attachment_viewmodel.dart';
 import 'package:app/ui/chat/voice/states/voice_input_state.dart';
 import 'package:app/ui/chat/voice/viewmodels/voice_input_viewmodel.dart';
 import 'package:app/ui/chat/voice/widgets/recording_strip.dart';
+import 'package:app/ui/chat/widgets/file_chip.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
+
+const attachmentSizeWarning = '附件总大小超过约 2 MB';
 
 // InputBar — bottom message composer.
 // - Disabled (grayed) when offline.
@@ -37,7 +41,8 @@ enum VoiceHint {
 class InputBar extends StatefulWidget {
   final bool disabled; // offline or no peer
   final bool streaming; // show cancel instead of send
-  final void Function(String text) onSend;
+  /// False keeps the draft intact while the chat destination is binding.
+  final bool Function(String text) onSend;
   final VoidCallback? onCancel;
   final VoidCallback? onOpenQuickActions;
   final VoidCallback? onStartAudio;
@@ -63,9 +68,8 @@ class InputBar extends StatefulWidget {
   /// Null in tests / when attachments aren't wired.
   final AttachmentViewModel? attachment;
 
-  /// Plan/30 — open the Camera/Gallery sheet. Null disables the attach
-  /// button (offline/streaming); vision/has-image gating is internal.
-  final VoidCallback? onOpenAttach;
+  /// Pass the current caption so a new attachment can be budgeted before reading.
+  final ValueChanged<String>? onOpenAttach;
 
   const InputBar({
     super.key,
@@ -164,11 +168,18 @@ class _InputBarState extends State<InputBar> {
   void _submit() {
     if (widget.attachment?.state is AttachmentPicking) return;
     final text = _controller.text.trim();
-    // An attached image makes an empty-caption send valid.
-    final hasImage = widget.attachment?.hasImage ?? false;
-    if (text.isEmpty && !hasImage) return;
-    _controller.clear();
-    widget.onSend(text);
+    final attachment = widget.attachment;
+    if (text.isEmpty && !(attachment?.state.hasAttachments ?? false)) return;
+    if (attachment != null && attachment.state.files.isNotEmpty) {
+      if (!attachment.state.filesSupported) return;
+      if (!attachment.fitsFrame(text)) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text(attachmentSizeWarning)));
+        return;
+      }
+    }
+    if (widget.onSend(text)) _controller.clear();
   }
 
   void _editQueued(QueuedMsg item) {
@@ -314,23 +325,20 @@ class _InputBarState extends State<InputBar> {
         voiceState is VoiceUnavailable &&
         voiceState.reason == VoiceUnavailableReason.unsupported;
 
-    // Ordered image attachments. Picking preserves the current preview list.
-    final attachedImages = attachState?.images ?? const <PickedImage>[];
-    final pickingImages = attachState is AttachmentPicking;
-    final hasImage = attachedImages.isNotEmpty;
-    final visionBlocked = attachState?.attachBlockedByVision ?? false;
-    final hasContent = !_empty || hasImage;
+    final picking = attachState is AttachmentPicking;
+    final hasAttachments = attachState?.hasAttachments ?? false;
+    final hasContent = !_empty || hasAttachments;
     final attachEnabled =
         widget.onOpenAttach != null &&
         canInteract &&
         !showStrip &&
-        !visionBlocked &&
-        !pickingImages &&
-        attachedImages.length < AttachmentViewModel.maxImages;
+        (widget.attachment == null ||
+            widget.attachment!.canAddImages ||
+            widget.attachment!.canAddFiles);
 
     final showQuickActions =
         _empty &&
-        !hasImage &&
+        !hasAttachments &&
         canInteract &&
         !widget.streaming &&
         !showStrip &&
@@ -357,11 +365,15 @@ class _InputBarState extends State<InputBar> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              if (hasImage)
-                _AttachmentPreviewStrip(
-                  images: attachedImages,
-                  removalEnabled: !pickingImages,
-                  onRemove: widget.attachment!.removeImageAt,
+              if (hasAttachments)
+                Flexible(
+                  child: SingleChildScrollView(
+                    child: _AttachmentPreviewStrip(
+                      state: attachState!,
+                      onRemoveImage: widget.attachment!.removeImageAt,
+                      onRemoveFile: widget.attachment!.removeFileAt,
+                    ),
+                  ),
                 ),
               for (final item in widget.queuedMessages)
                 _QueuedMessagePreview(
@@ -380,7 +392,8 @@ class _InputBarState extends State<InputBar> {
                   ),
                   _AttachButton(
                     enabled: attachEnabled,
-                    onTap: widget.onOpenAttach,
+                    onTap: () =>
+                        widget.onOpenAttach?.call(_controller.text.trim()),
                   ),
                   const SizedBox(width: 10),
                   // Text field (doubles as the image caption when one is set).
@@ -413,7 +426,7 @@ class _InputBarState extends State<InputBar> {
                             ? 'Offline…'
                             : widget.streaming
                             ? 'Steer current response…'
-                            : hasImage
+                            : hasAttachments
                             ? 'Add a caption…'
                             : 'Send a message…',
                         hintStyle: TextStyle(
@@ -454,7 +467,12 @@ class _InputBarState extends State<InputBar> {
                   _ComposerActionButton(
                     streaming: widget.streaming,
                     hasContent: hasContent,
-                    disabled: widget.disabled || pickingImages,
+                    disabled:
+                        widget.disabled ||
+                        picking ||
+                        (attachState != null &&
+                            attachState.files.isNotEmpty &&
+                            !attachState.filesSupported),
                     onSendText: _submit,
                     onCancel: widget.onCancel,
                     onStartAudio: widget.onStartAudio,
@@ -630,8 +648,7 @@ class _InlineStopButton extends StatelessWidget {
   }
 }
 
-/// The attach button stays available during a working turn and while the
-/// current ordered image set remains below its cap.
+/// The attach button stays available during a working turn.
 class _AttachButton extends StatelessWidget {
   const _AttachButton({required this.enabled, required this.onTap});
 
@@ -648,7 +665,7 @@ class _AttachButton extends StatelessWidget {
         padding: EdgeInsets.zero,
         iconSize: 18,
         splashRadius: 18,
-        tooltip: 'Attach image',
+        tooltip: 'Attach',
         icon: Icon(
           LucideIcons.paperclip,
           color: enabled
@@ -663,17 +680,20 @@ class _AttachButton extends StatelessWidget {
 
 class _AttachmentPreviewStrip extends StatelessWidget {
   const _AttachmentPreviewStrip({
-    required this.images,
-    required this.removalEnabled,
-    required this.onRemove,
+    required this.state,
+    required this.onRemoveImage,
+    required this.onRemoveFile,
   });
 
-  final List<PickedImage> images;
-  final bool removalEnabled;
-  final void Function(int index) onRemove;
+  final AttachmentState state;
+  final ValueChanged<int> onRemoveImage;
+  final ValueChanged<int> onRemoveFile;
 
   @override
   Widget build(BuildContext context) {
+    final images = state.images;
+    final files = state.files;
+    final removalEnabled = state is! AttachmentPicking;
     final atLimit = images.length >= AttachmentViewModel.maxImages;
     return Padding(
       key: const Key('attach-preview-strip'),
@@ -682,30 +702,49 @@ class _AttachmentPreviewStrip extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           SizedBox(
-            height: 78,
+            height: files.isEmpty
+                ? 78
+                : math.max(78.0, FileChip.previewHeight(context)),
             child: ListView.separated(
               scrollDirection: Axis.horizontal,
-              itemCount: images.length,
+              itemCount: images.length + files.length,
               separatorBuilder: (_, _) => const SizedBox(width: 8),
-              itemBuilder: (context, index) => _AttachmentPreview(
-                key: Key('attach-preview-$index'),
-                image: images[index],
-                removeKey: Key('attach-remove-$index'),
-                onRemove: removalEnabled ? () => onRemove(index) : null,
+              itemBuilder: (context, index) {
+                if (index < images.length) {
+                  return _AttachmentPreview(
+                    key: Key('attach-preview-$index'),
+                    image: images[index],
+                    removeKey: Key('attach-remove-$index'),
+                    onRemove: removalEnabled
+                        ? () => onRemoveImage(index)
+                        : null,
+                  );
+                }
+                final fileIndex = index - images.length;
+                return Center(
+                  child: FileChip(
+                    files[fileIndex].metadata,
+                    onRemove: removalEnabled
+                        ? () => onRemoveFile(fileIndex)
+                        : null,
+                  ),
+                );
+              },
+            ),
+          ),
+          if (images.isNotEmpty) ...[
+            const SizedBox(height: 2),
+            Text(
+              atLimit
+                  ? '${images.length}/10 images · limit reached'
+                  : '${images.length}/10 images',
+              key: const Key('attach-image-count'),
+              style: context.typo.sansBody.copyWith(
+                color: atLimit ? context.colors.warning : context.colors.muted,
+                fontSize: 11,
               ),
             ),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            atLimit
-                ? '${images.length}/10 images · limit reached'
-                : '${images.length}/10 images',
-            key: const Key('attach-image-count'),
-            style: context.typo.sansBody.copyWith(
-              color: atLimit ? context.colors.warning : context.colors.muted,
-              fontSize: 11,
-            ),
-          ),
+          ],
         ],
       ),
     );

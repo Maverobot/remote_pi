@@ -165,6 +165,16 @@ interactive loop), so the app exposes only the actions that have a clean
 SDK call. The [`pi-telegram`](https://github.com/llblab/pi-telegram) adapter
 follows the same pattern.
 
+### Files
+
+Choose **File** in the phone's attachment menu to send one or more files
+with an optional caption. The limit is about **2 MiB total**, shared with
+images and text. The relay operator can read the contents. Pi saves files
+under `~/.pi/remote/uploads/<session>/<timestamp>-<uuid>/` (`REMOTE_PI_HOME`
+replaces `~`) and gives the agent their paths, not their bytes. This works
+with text-only models too. **Files are not cleaned up automatically**; remove
+them manually when you no longer need them.
+
 ### Images
 
 The Android app can attach **up to 10 images** (camera or gallery) to one
@@ -181,7 +191,7 @@ the response or its Stop target.
 
 Whether a model accepts images is surfaced as a `vision` flag on each
 `WireModel` (derived from the SDK's `Model.input` including `"image"`); the app
-greys out the attach button when the active model is text-only.
+hides the camera and gallery options when the active model is text-only.
 
 The **relay is unchanged** — the image travels inside the same application
 message container as the text, so there's no binary channel (large files are a

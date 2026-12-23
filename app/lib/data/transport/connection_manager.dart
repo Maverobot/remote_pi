@@ -126,7 +126,9 @@ class ConnectionManager extends Service {
   // alive RIGHT NOW (in the relay snapshot). Rooms in `_roomsByPeer`
   // but not in `_liveRoomIds` are "offline" (last-seen state).
   final Map<String, List<RoomInfo>> _roomsByPeer = <String, List<RoomInfo>>{};
-  final Map<String, Set<String>> _liveRoomIds = <String, Set<String>>{};
+  // Keep a token per live interval: an end + re-announce can be coalesced
+  // into one roomsStream event, even with the same startedAt.
+  final Map<String, Map<String, Object>> _liveRoomIds = {};
   final _roomsController =
       StreamController<Map<String, List<RoomInfo>>>.broadcast();
   bool _roomsRestored = false;
@@ -672,7 +674,7 @@ class ConnectionManager extends Service {
               _roomsByPeer.remove(key);
             }
           }
-          final removedLive = _liveRoomIds[key]?.remove(roomId) ?? false;
+          final removedLive = _liveRoomIds[key]?.remove(roomId) != null;
           if (_liveRoomIds[key]?.isEmpty ?? false) {
             _liveRoomIds.remove(key);
           }
@@ -713,7 +715,7 @@ class ConnectionManager extends Service {
           thinking: thinking ?? preservedThinking,
           working: working ?? preservedWorking,
         );
-        final liveAlready = _liveRoomIds[key]?.contains(roomId) ?? false;
+        final liveAlready = _liveRoomIds[key]?.containsKey(roomId) ?? false;
         final identicalEntry = existingIdx >= 0 && list[existingIdx] == next;
         if (identicalEntry && liveAlready) {
           // No-op announce — relay re-broadcast. Skip to keep the UI
@@ -723,7 +725,7 @@ class ConnectionManager extends Service {
         list.removeWhere((r) => r.roomId == roomId);
         list.add(next);
         _roomsByPeer[key] = list;
-        (_liveRoomIds[key] ??= <String>{}).add(roomId);
+        (_liveRoomIds[key] ??= {})[roomId] ??= Object();
         roomsDirty = true;
         // Persist the new view so cold restart shows the same tiles.
         // ignore: unawaited_futures
@@ -739,7 +741,7 @@ class ConnectionManager extends Service {
         // Mark the room offline but KEEP it in the cached set so the
         // tile stays in Home (now grey). Removing from _liveRoomIds
         // is enough.
-        final removed = _liveRoomIds[key]?.remove(roomId) ?? false;
+        final removed = _liveRoomIds[key]?.remove(roomId) != null;
         if (_liveRoomIds[key]?.isEmpty ?? false) {
           _liveRoomIds.remove(key);
         }
@@ -832,7 +834,7 @@ class ConnectionManager extends Service {
         final newLive = visibleRooms.map((r) => r.roomId).toSet();
         final liveChanged = !_setEquals(
           newLive,
-          _liveRoomIds[key] ?? const <String>{},
+          _liveRoomIds[key]?.keys.toSet() ?? const <String>{},
         );
         final listChanged = purgedHidden || !_roomListEquals(newList, existing);
         if (!liveChanged && !listChanged) {
@@ -841,7 +843,10 @@ class ConnectionManager extends Service {
           break;
         }
         _roomsByPeer[key] = newList;
-        _liveRoomIds[key] = newLive;
+        final previousLive = _liveRoomIds[key];
+        _liveRoomIds[key] = {
+          for (final id in newLive) id: previousLive?[id] ?? Object(),
+        };
         roomsDirty = true;
         // ignore: unawaited_futures
         _persistRoomsForPeer(key);
@@ -935,9 +940,12 @@ class ConnectionManager extends Service {
   /// and tiles go green again.
   bool isRoomLive(String epk, String roomId) {
     if (_status is! StatusOnline) return false;
-    final live = _liveRoomIds[toStandardB64(epk)];
-    return live != null && live.contains(roomId);
+    return roomLiveToken(epk, roomId) != null;
   }
+
+  /// Stable across metadata updates, replaced after any loss of presence.
+  Object? roomLiveToken(String epk, String roomId) =>
+      _liveRoomIds[toStandardB64(epk)]?[roomId];
 
   /// Plan/32 — `true` when the relay's last room-meta broadcast for
   /// `(epk, roomId)` carried `working: true` (an in-flight agent turn).
@@ -1232,7 +1240,7 @@ class ConnectionManager extends Service {
     if (activeEpk == null) return;
     final key = toStandardB64(activeEpk);
     final live = _liveRoomIds[key];
-    if (live == null || !live.contains(_activeRoomId)) return;
+    if (live == null || !live.containsKey(_activeRoomId)) return;
     live.remove(_activeRoomId);
     if (live.isEmpty) _liveRoomIds.remove(key);
     if (!_roomsController.isClosed) {

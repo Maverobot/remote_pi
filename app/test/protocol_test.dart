@@ -391,6 +391,78 @@ void main() {
     });
   });
 
+  group('file attachments', () {
+    test('send bytes inline but omit files on legacy messages', () {
+      final message = UserMessage(
+        id: 'm',
+        text: '',
+        files: const [
+          WireFile(name: 'a.txt', mime: 'text/plain', data: 'QQ=='),
+        ],
+      );
+      expect(jsonDecode(encodeClient(message))['files'], [
+        {'name': 'a.txt', 'mime': 'text/plain', 'data': 'QQ=='},
+      ]);
+      expect(UserMessage(id: 'm', text: '').toJson(), isNot(contains('files')));
+    });
+
+    test('user_message echo and session_history restore references', () {
+      final input = {
+        'id': 'm',
+        'text': '',
+        'unknown': true,
+        'files': [
+          {
+            'name': 'a.txt',
+            'mime': 'text/plain',
+            'size': 1,
+            'path': '/tmp/a.txt',
+          },
+        ],
+      };
+      final echo =
+          ServerMessage.fromJson({'type': 'user_message', ...input})
+              as UserInput;
+      final history =
+          ServerMessage.fromJson({
+                'type': 'session_history',
+                'in_reply_to': 'sync',
+                'session_started_at': 0,
+                'eos': true,
+                'events': [
+                  {'type': 'user_input', 'ts': 1, ...input},
+                ],
+              })
+              as SessionHistory;
+      expect(echo.files, const [
+        WireFileRef(
+          name: 'a.txt',
+          mime: 'text/plain',
+          size: 1,
+          path: '/tmp/a.txt',
+        ),
+      ]);
+      expect((history.events.single as UserInputEvt).files, echo.files);
+    });
+
+    test('files capability is opt-in and tolerates new fields', () {
+      final legacy = {
+        'type': 'models_list',
+        'in_reply_to': 'm',
+        'models': [],
+        'unknown': true,
+      };
+      expect(ModelsList.fromJson(legacy).features, isEmpty);
+      expect(
+        ModelsList.fromJson({
+          ...legacy,
+          'features': ['files'],
+        }).features,
+        ['files'],
+      );
+    });
+  });
+
   // Plan/30 — image attachments on user_message + WireModel.vision.
   group('image attachments (plan 30)', () {
     test('UserMessage without images omits the field (retro-compat)', () {

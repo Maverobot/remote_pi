@@ -6,10 +6,15 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:app/data/actions/actions_repository.dart';
+import 'package:app/data/files/file_picker_service.dart';
 import 'package:app/data/images/image_picker_service.dart';
 import 'package:app/protocol/protocol.dart';
 import 'package:app/ui/chat/attachment/states/attachment_state.dart';
 import 'package:app/ui/chat/attachment/viewmodels/attachment_viewmodel.dart';
+import 'package:file_selector/file_selector.dart';
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, debugDefaultTargetPlatformOverride;
+import 'package:flutter/services.dart' show MethodChannel, PlatformException;
 import 'package:flutter_test/flutter_test.dart';
 
 class _FakePicker implements IImagePickerService {
@@ -86,6 +91,226 @@ WireModel _model({required bool vision, String name = 'M'}) => WireModel(
 );
 
 void main() {
+  group('Android document picker', () {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const channel = MethodChannel('remote_pi/files');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    late AttachmentViewModel vm;
+
+    setUp(() async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final actions = _FakeActions()
+        ..catalogue = const ModelsCatalogue(models: [], features: ['files']);
+      vm = AttachmentViewModel(_FakePicker(), actions);
+      await Future<void>.delayed(Duration.zero);
+    });
+
+    tearDown(() {
+      messenger.setMockMethodCallHandler(channel, null);
+      debugDefaultTargetPlatformOverride = null;
+      vm.dispose();
+    });
+
+    test(
+      'rejects large metadata before read and preserves build.log despite text MIME',
+      () async {
+        final reads = <Object?>[];
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'pick') {
+            return [
+              {'uri': 'content://huge', 'name': 'big.bin', 'size': 1 << 40},
+              {
+                'uri': 'content://log',
+                'name': 'build.log',
+                'size': 3,
+                'mime': 'text/plain',
+              },
+            ];
+          }
+          expect(call.method, 'read');
+          reads.add(call.arguments);
+          return Uint8List(3);
+        });
+        final hint = vm.hints.first;
+        await vm.pickFiles();
+        expect(await hint, AttachHint.attachmentsTooLarge);
+        expect(reads, [
+          {'uri': 'content://log', 'maxBytes': 3},
+        ]);
+        expect(vm.state.files.single.name, 'build.log');
+        expect(vm.state.files.single.mime, 'text/plain');
+      },
+    );
+
+    test(
+      'missing display names use decoded basenames and preserve valid siblings of failed queries',
+      () async {
+        final reads = <String>[];
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'pick') {
+            return [
+              {'uri': 'content://docs/a', 'name': 'a.md'},
+              null, // provider query threw for this item
+              {
+                'uri': 'content://docs/folder%2Fsub%5Cbuild%20one.log',
+                'name': null,
+                'mime': 'text/plain',
+              },
+              {'uri': 'content://docs/'},
+            ];
+          }
+          reads.add(call.arguments['uri'] as String);
+          return Uint8List(3);
+        });
+        final hint = vm.hints.first;
+        await vm.pickFiles();
+        expect(vm.state.files.map((file) => file.name), [
+          'a.md',
+          'build one.log',
+          'file',
+        ]);
+        expect(reads, hasLength(3));
+        expect(await hint, AttachHint.pickFailed);
+      },
+    );
+
+    test('malformed names and failed reads preserve valid siblings', () async {
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'pick') {
+          return [
+            {'uri': 'content://docs/a', 'name': 'a.md'},
+            {'uri': 'content://docs/a%FF.txt', 'name': null},
+            {'uri': 'content://docs/broken', 'name': 'broken.md'},
+            {'uri': 'content://docs/d', 'name': 'd.md'},
+          ];
+        }
+        if (call.arguments['uri'] == 'content://docs/broken') {
+          throw PlatformException(code: 'read_failed');
+        }
+        return Uint8List(3);
+      });
+      final hint = vm.hints.first;
+      await vm.pickFiles();
+      expect(vm.state.files.map((file) => file.name), ['a.md', 'file', 'd.md']);
+      expect(await hint, AttachHint.pickFailed);
+    });
+
+    test(
+      'unknown sizes use only the remaining budget and overflow preserves other files',
+      () async {
+        final limits = <int>[];
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'pick') {
+            return [
+              {'uri': 'content://one', 'name': 'one.pdf', 'size': null},
+              {'uri': 'content://two', 'name': 'two.pdf', 'size': -1},
+            ];
+          }
+          limits.add(call.arguments['maxBytes'] as int);
+          if (call.arguments['uri'] == 'content://two') {
+            throw PlatformException(code: 'too_large');
+          }
+          return Uint8List(100000);
+        });
+        final hint = vm.hints.first;
+        await vm.pickFiles(text: 'caption');
+        expect(await hint, AttachHint.attachmentsTooLarge);
+        expect(limits, hasLength(2));
+        expect(limits.first, inInclusiveRange(100000, 2064384));
+        expect(limits.last, lessThan(limits.first - 100000));
+        expect(vm.state.files.single.name, 'one.pdf');
+        expect(vm.state.files.single.mime, 'application/pdf');
+        expect(vm.state.files.single.bytes.length, 100000);
+      },
+    );
+  });
+
+  test('only advertised files are selectable, even without vision', () async {
+    final actions = _FakeActions();
+    var calls = 0;
+    final vm = AttachmentViewModel(
+      _FakePicker(),
+      actions,
+      filePicker: FilePickerService(
+        select: () async {
+          calls++;
+          return [
+            XFile.fromData(
+              Uint8List(3),
+              path: 'image.jpg',
+              mimeType: 'image/custom',
+            ),
+            XFile.fromData(Uint8List(4), path: 'doc.pdf'),
+            XFile.fromData(Uint8List(5), path: 'blob'),
+          ];
+        },
+      ),
+    );
+    addTearDown(vm.dispose);
+    await vm.pickFiles();
+    expect(calls, 0);
+    actions.catalogue = ModelsCatalogue(
+      models: const [],
+      current: _model(vision: false),
+      features: const ['files'],
+    );
+    actions.pushMeta(const ActiveRoomMeta(model: 'M'));
+    await Future<void>.delayed(Duration.zero);
+    expect(vm.canAddImages, isFalse);
+    expect(vm.canAddFiles, isTrue);
+    await vm.pickFiles();
+    expect(vm.state.files.map((file) => file.mime), [
+      'image/custom',
+      'application/pdf',
+      'application/octet-stream',
+    ]);
+    vm.removeFileAt(1);
+    final sent = vm.prepareForSend();
+    vm.clearAfterSend();
+    expect(sent.files.map((file) => file.name), ['image.jpg', 'blob']);
+    expect(sent.images, isEmpty);
+    expect(vm.state, isA<AttachmentEmpty>());
+    expect(vm.canAddFiles, isTrue);
+  });
+
+  test(
+    'double-base64 budget includes files, images and UTF-8 caption',
+    () async {
+      final actions = _FakeActions()
+        ..catalogue = const ModelsCatalogue(models: [], features: ['files']);
+      final picker = _FakePicker()
+        ..nextCamera = PickedImage(
+          bytes: Uint8List(600000),
+          mime: 'image/jpeg',
+        );
+      final vm = AttachmentViewModel(
+        picker,
+        actions,
+        filePicker: FilePickerService(
+          select: () async => [
+            XFile.fromData(Uint8List(2097152), path: 'too-big'),
+            XFile.fromData(Uint8List(1400000), path: 'keep'),
+            XFile.fromData(Uint8List(100000), path: 'too-much-together'),
+          ],
+        ),
+      );
+      addTearDown(vm.dispose);
+      await vm.pickFromCamera();
+      final hint = vm.hints.first;
+      await vm.pickFiles();
+      expect(await hint, AttachHint.attachmentsTooLarge);
+      expect(vm.state.files.single.name, 'keep');
+      expect(vm.state.images, hasLength(1));
+      expect(vm.fitsFrame('small caption'), isTrue);
+      expect(vm.fitsFrame('字' * 30000), isFalse);
+      vm.removeImageAt(0);
+      expect(vm.fitsFrame('字' * 30000), isTrue);
+      vm.removeFileAt(0);
+      expect(vm.state, isA<AttachmentEmpty>());
+    },
+  );
+
   test(
     'gallery and camera append in stable order; indexed removal preserves the rest',
     () async {
@@ -124,24 +349,23 @@ void main() {
     },
   );
 
-  test(
-    'takeImagesForSend returns every image as base64 and resets atomically',
-    () async {
-      final picker = _FakePicker()
-        ..nextGallery = [
-          PickedImage(bytes: Uint8List.fromList([10]), mime: 'image/jpeg'),
-          PickedImage(bytes: Uint8List.fromList([20]), mime: 'image/jpeg'),
-        ];
-      final vm = AttachmentViewModel(picker, _FakeActions());
-      await vm.pickFromGallery();
+  test('prepareForSend keeps every image until acceptance', () async {
+    final picker = _FakePicker()
+      ..nextGallery = [
+        PickedImage(bytes: Uint8List.fromList([10]), mime: 'image/jpeg'),
+        PickedImage(bytes: Uint8List.fromList([20]), mime: 'image/jpeg'),
+      ];
+    final vm = AttachmentViewModel(picker, _FakeActions());
+    await vm.pickFromGallery();
 
-      final images = vm.takeImagesForSend();
-      expect(images.map((image) => base64Decode(image.data).single), [10, 20]);
-      expect(vm.state, isA<AttachmentEmpty>());
-      expect(vm.takeImagesForSend(), isEmpty);
-      vm.dispose();
-    },
-  );
+    final images = vm.prepareForSend().images;
+    expect(vm.imageCount, 2);
+    vm.clearAfterSend();
+    expect(images.map((image) => base64Decode(image.data).single), [10, 20]);
+    expect(vm.state, isA<AttachmentEmpty>());
+    expect(vm.prepareForSend().images, isEmpty);
+    vm.dispose();
+  });
 
   test(
     'the tenth image reaches the cap, emits feedback, and blocks additions',
@@ -188,7 +412,7 @@ void main() {
       vm.removeImageAt(0);
       expect(vm.imageCount, 1, reason: 'existing preview cannot mutate');
       expect(
-        vm.takeImagesForSend(),
+        vm.prepareForSend().images,
         isEmpty,
         reason: 'send capture is blocked',
       );

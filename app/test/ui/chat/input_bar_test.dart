@@ -21,7 +21,7 @@ void main() {
           body: InputBar(
             disabled: disabled,
             streaming: streaming,
-            onSend: (_) {},
+            onSend: (_) => true,
             onCancel: () {},
             onOpenQuickActions: onOpenQuickActions,
           ),
@@ -154,7 +154,10 @@ void main() {
           body: InputBar(
             disabled: false,
             streaming: true,
-            onSend: (text) => sent = text,
+            onSend: (text) {
+              sent = text;
+              return true;
+            },
             onCancel: () {},
             onSetQueued: (text) => queued = text,
           ),
@@ -192,7 +195,7 @@ void main() {
                 createdAt: DateTime.fromMillisecondsSinceEpoch(1),
               ),
             ],
-            onSend: (_) {},
+            onSend: (_) => true,
             onCancel: () {},
             onClearQueued: (id) => cleared = id,
           ),
@@ -228,7 +231,7 @@ void main() {
                 createdAt: DateTime.fromMillisecondsSinceEpoch(1),
               ),
             ],
-            onSend: (_) {},
+            onSend: (_) => true,
             onCancel: () {},
             onClearQueued: (_) {},
           ),
@@ -253,7 +256,10 @@ void main() {
           body: InputBar(
             disabled: false,
             streaming: true,
-            onSend: (text) => sent = text,
+            onSend: (text) {
+              sent = text;
+              return true;
+            },
             onCancel: () {},
           ),
         ),
@@ -310,7 +316,10 @@ void main() {
           body: InputBar(
             disabled: false,
             streaming: false,
-            onSend: sent.add,
+            onSend: (text) {
+              sent.add(text);
+              return true;
+            },
             onCancel: () {},
           ),
         ),
@@ -356,7 +365,10 @@ void main() {
           body: InputBar(
             disabled: false,
             streaming: true,
-            onSend: sent.add,
+            onSend: (text) {
+              sent.add(text);
+              return true;
+            },
             onCancel: () {},
           ),
         ),

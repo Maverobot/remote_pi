@@ -378,7 +378,7 @@ describe("asynchronous registry refresh", () => {
       { type: "list_models", id: "async-list" });
     expect(sender.sent).toHaveLength(1);
     expect(sender.sent[0]).toMatchObject({
-      type: "models_list", in_reply_to: "async-list",
+      type: "models_list", in_reply_to: "async-list", features: ["files"],
       models: [wireFromModel(sampleModel)],
     });
   });

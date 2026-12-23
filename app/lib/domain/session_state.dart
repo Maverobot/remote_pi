@@ -44,6 +44,32 @@ class MessageImage {
   int get hashCode => Object.hash(data, mime);
 }
 
+/// Metadata retained by the chat. The host supplies the path on confirmation.
+class MessageFile {
+  final String name;
+  final String mime;
+  final int size;
+  final String path;
+
+  const MessageFile({
+    required this.name,
+    required this.mime,
+    required this.size,
+    this.path = '',
+  });
+
+  @override
+  bool operator ==(Object other) =>
+      other is MessageFile &&
+      other.name == name &&
+      other.mime == mime &&
+      other.size == size &&
+      other.path == path;
+
+  @override
+  int get hashCode => Object.hash(name, mime, size, path);
+}
+
 /// Android-owned queued follow-up shown above the composer. Protocol-free
 /// domain value; SyncService maps wire items into this shape.
 class QueuedMsg {
@@ -78,6 +104,7 @@ class UserMsg extends ChatMessage {
 
   /// Ordered images attached to this message. Empty for text-only messages.
   final List<MessageImage> images;
+  final List<MessageFile> files;
 
   UserMsg({
     required super.id,
@@ -85,7 +112,9 @@ class UserMsg extends ChatMessage {
     this.status = UserMsgStatus.confirmed,
     this.steering = false,
     List<MessageImage> images = const [],
-  }) : images = List.unmodifiable(images);
+    List<MessageFile> files = const [],
+  }) : images = List.unmodifiable(images),
+       files = List.unmodifiable(files);
 
   UserMsg copyWith({UserMsgStatus? status, bool? steering}) => UserMsg(
     id: id,
@@ -93,6 +122,7 @@ class UserMsg extends ChatMessage {
     status: status ?? this.status,
     steering: steering ?? this.steering,
     images: images,
+    files: files,
   );
 
   @override
@@ -102,14 +132,21 @@ class UserMsg extends ChatMessage {
       other.text == text &&
       other.status == status &&
       other.steering == steering &&
-      _sameMessageImages(other.images, images);
+      _sameAttachments(other.images, images) &&
+      _sameAttachments(other.files, files);
 
   @override
-  int get hashCode =>
-      Object.hash(id, text, status, steering, Object.hashAll(images));
+  int get hashCode => Object.hash(
+    id,
+    text,
+    status,
+    steering,
+    Object.hashAll(images),
+    Object.hashAll(files),
+  );
 }
 
-bool _sameMessageImages(List<MessageImage> left, List<MessageImage> right) {
+bool _sameAttachments<T>(List<T> left, List<T> right) {
   if (identical(left, right)) return true;
   if (left.length != right.length) return false;
   for (var index = 0; index < left.length; index++) {

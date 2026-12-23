@@ -32,10 +32,23 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('attach-camera')), findsOneWidget);
     expect(find.byKey(const Key('attach-gallery')), findsOneWidget);
+    expect(find.text('File'), findsNothing);
 
     // Switch session on the tablet master list → sheet must dismiss.
     selection.select('e2', 'r2', 'Chat 2');
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('attach-camera')), findsNothing);
+
+    final source = showAttachSheet(
+      pageContext,
+      allowImages: false,
+      allowFiles: true,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Camera'), findsNothing);
+    expect(find.text('Photo Library'), findsNothing);
+    await tester.tap(find.text('File'));
+    await tester.pumpAndSettle();
+    expect(await source, AttachSource.file);
   });
 }

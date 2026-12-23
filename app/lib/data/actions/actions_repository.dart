@@ -11,7 +11,7 @@
 //      [ActionFailure] on disconnect / timeout)
 //
 // `list_models` results are cached per active (peer, room) for the
-// session. Three cache-invalidation paths:
+// session. Cache-invalidation paths:
 //
 //   1. Local `setModel` — caller knows the cache is stale, drops it.
 //   2. External `room_meta_updated` carrying a different model than
@@ -19,6 +19,7 @@
 //      TUI's `/model` switched it). Detected by listening to the
 //      ConnectionManager's `roomsStream`.
 //   3. Manual `forceRefresh: true` from the picker's pull-to-refresh.
+//   4. A new channel or room incarnation must advertise its capabilities.
 //
 // The repository also exposes [activeRoomMeta] — a typed snapshot of
 // `(model, thinking)` for the active room — so the QuickActions
@@ -38,7 +39,12 @@ import 'package:app/protocol/uuid7.dart';
 class ModelsCatalogue {
   final List<WireModel> models;
   final WireModel? current;
-  const ModelsCatalogue({required this.models, this.current});
+  final List<String> features;
+  const ModelsCatalogue({
+    required this.models,
+    this.current,
+    this.features = const [],
+  });
 }
 
 /// Plan/28 Wave D — snapshot of the active room's meta, as broadcast
@@ -52,6 +58,8 @@ class ActiveRoomMeta {
   final String? peerEpk;
   /// Pi-side room id this snapshot describes — defaults to `'main'`.
   final String roomId;
+  /// Null until the relay has supplied room information.
+  final bool? live;
   /// Display model name from `meta.model` (e.g. "Claude Opus 4.7").
   /// `null` until the Pi publishes it (or while disconnected).
   final String? model;
@@ -64,6 +72,7 @@ class ActiveRoomMeta {
   const ActiveRoomMeta({
     this.peerEpk,
     this.roomId = 'main',
+    this.live,
     this.model,
     this.thinking,
   });
@@ -73,11 +82,12 @@ class ActiveRoomMeta {
       other is ActiveRoomMeta &&
       other.peerEpk == peerEpk &&
       other.roomId == roomId &&
+      other.live == live &&
       other.model == model &&
       other.thinking == thinking;
 
   @override
-  int get hashCode => Object.hash(peerEpk, roomId, model, thinking);
+  int get hashCode => Object.hash(peerEpk, roomId, live, model, thinking);
 }
 
 /// Typed failure thrown by [ActionsRepository] when an action cannot
@@ -106,8 +116,8 @@ abstract class IActionsRepository extends Repository {
   /// snapshot and on every connection-status change.
   ActiveRoomMeta get activeRoomMeta;
 
-  /// Stream of [activeRoomMeta] snapshots — deduplicated by equality
-  /// so consumers don't rebuild on no-op emits.
+  /// Active meta changes, including invalidation or explicit refresh of
+  /// the active room's models catalogue.
   Stream<ActiveRoomMeta> get activeRoomMetaStream;
 }
 
@@ -123,11 +133,8 @@ class ActionsRepository extends Repository implements IActionsRepository {
   final Map<String, _Pending> _pending = {};
   final Map<String, ModelsCatalogue> _modelsCache = {};
 
-  /// Plan/28 Wave D — last model name we observed via `roomsStream`
-  /// per session key. Lets us detect "the model changed externally"
-  /// without invalidating the cache on the local round-trip we just
-  /// initiated (which has already cleared the cache directly).
-  final Map<String, String?> _lastKnownModelName = {};
+  final Map<String, (String?, int?, Object?)> _catalogueSources = {};
+  int _catalogueRevision = 0;
 
   ActiveRoomMeta _activeRoomMeta = const ActiveRoomMeta();
   final _activeRoomMetaController =
@@ -150,6 +157,7 @@ class ActionsRepository extends Repository implements IActionsRepository {
   // ---------------------------------------------------------------------------
 
   void _onStatus(ConnectionStatus s) {
+    final previous = _channel;
     _msgSub?.cancel();
     _msgSub = null;
     if (s is StatusOnline) {
@@ -162,7 +170,12 @@ class ActionsRepository extends Repository implements IActionsRepository {
       _channel = null;
       _failAllPending('disconnected');
     }
-    _refreshActiveRoomMeta();
+    final changed = !identical(previous, _channel);
+    if (changed) {
+      _catalogueRevision++;
+      _modelsCache.clear();
+    }
+    _refreshActiveRoomMeta(channelChanged: changed);
   }
 
   void _onRooms(Map<String, List<RoomInfo>> _) {
@@ -185,13 +198,22 @@ class ActionsRepository extends Repository implements IActionsRepository {
             ActionFailure(error.isEmpty ? 'action failed' : error),
           );
         }
-      case ModelsList(:final inReplyTo, :final models, :final current):
+      case ModelsList(
+        :final inReplyTo,
+        :final models,
+        :final current,
+        :final features,
+      ):
         final p = _pending.remove(inReplyTo);
         if (p == null) return;
         p.timeout.cancel();
         if (!p.completer.isCompleted) {
           p.completer.complete(
-            ModelsCatalogue(models: models, current: current),
+            ModelsCatalogue(
+              models: models,
+              current: current,
+              features: features,
+            ),
           );
         }
       default:
@@ -216,7 +238,7 @@ class ActionsRepository extends Repository implements IActionsRepository {
   // Active room meta + cache invalidation
   // ---------------------------------------------------------------------------
 
-  void _refreshActiveRoomMeta() {
+  void _refreshActiveRoomMeta({bool channelChanged = false}) {
     final peer = _conn.activePeer;
     final epk = peer?.remoteEpk;
     final roomId = _conn.activeRoomId;
@@ -232,25 +254,25 @@ class ActionsRepository extends Repository implements IActionsRepository {
       }
     }
 
+    final token = epk == null ? null : _conn.roomLiveToken(epk, roomId);
     final next = ActiveRoomMeta(
       peerEpk: epk,
       roomId: roomId,
+      live: active == null ? null : token != null,
       model: active?.model,
       thinking: active?.thinking,
     );
 
-    // Plan/28 Wave D — detect external model changes. The local
-    // `setModel` path already drops the cache directly; here we only
-    // care about transitions of model name learned via room broadcasts.
-    final key = '$epk|$roomId';
-    final previousModel = _lastKnownModelName[key];
-    final hadPreviousKnowledge = _lastKnownModelName.containsKey(key);
-    if (hadPreviousKnowledge && previousModel != next.model) {
+    final key = _sessionKey();
+    final source = (next.model, active?.startedAt, token);
+    final changed = _catalogueSources[key] != source;
+    if (changed) {
+      _catalogueRevision++;
       _modelsCache.remove(key);
+      _catalogueSources[key] = source;
     }
-    _lastKnownModelName[key] = next.model;
 
-    if (next == _activeRoomMeta) return;
+    if (!channelChanged && !changed && next == _activeRoomMeta) return;
     _activeRoomMeta = next;
     if (!_activeRoomMetaController.isClosed) {
       _activeRoomMetaController.add(next);
@@ -300,17 +322,25 @@ class ActionsRepository extends Repository implements IActionsRepository {
 
   @override
   Future<ModelsCatalogue> listModels({bool forceRefresh = false}) async {
+    // A control frame may already have landed before the debounced stream.
+    _refreshActiveRoomMeta();
     final key = _sessionKey();
     if (!forceRefresh) {
       final cached = _modelsCache[key];
       if (cached != null) return cached;
     }
-    final result =
-        await _dispatch<ModelsCatalogue>((id) => ListModels(id: id));
-    // Re-evaluate the session key — the user may have switched rooms
-    // mid-flight. We only cache against the key the *response* belongs
-    // to, which is the live one when it resolves.
-    _modelsCache[_sessionKey()] = result;
+    if (forceRefresh) _catalogueRevision++;
+    final revision = _catalogueRevision;
+    final result = await _dispatch<ModelsCatalogue>((id) => ListModels(id: id));
+    // A previous room's capabilities must never enable files on a new host.
+    _refreshActiveRoomMeta();
+    if (key != _sessionKey() || revision != _catalogueRevision) {
+      throw const ActionFailure('models request superseded');
+    }
+    _modelsCache[key] = result;
+    if (forceRefresh && !_activeRoomMetaController.isClosed) {
+      _activeRoomMetaController.add(_activeRoomMeta);
+    }
     return result;
   }
 
@@ -354,7 +384,7 @@ class ActionsRepository extends Repository implements IActionsRepository {
     _roomsSub?.cancel();
     _failAllPending('disposed');
     _modelsCache.clear();
-    _lastKnownModelName.clear();
+    _catalogueSources.clear();
     _activeRoomMetaController.close();
     super.dispose();
   }

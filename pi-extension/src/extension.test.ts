@@ -9,12 +9,12 @@ import { EventEmitter } from "node:events";
 import { decodeServer } from "./protocol/codec.js";
 import type { ServerMessage } from "./protocol/types.js";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getCapabilities, setCapabilities } from "@earendil-works/pi-tui";
-import type { ExtensionAPI, ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 
 function clearPiSubagentEnv(): void {
   delete process.env["PI_SUBAGENT_CHILD"];
@@ -1952,6 +1952,166 @@ describe("multi-channel broadcast (W2D)", () => {
       id: "q-fail",
       text: "after fail",
       items: [expect.objectContaining({ id: "q-fail", text: "after fail" })],
+    });
+  });
+
+  describe("inline file attachments", () => {
+    const header = "[remote-pi attachments] The user attached files from the Remote Pi app. They are saved on this machine; read them with your tools if needed.";
+    const file = { name: "build.log", mime: "text/plain", data: "QUJD" };
+    const wake = vi.fn();
+    const send = vi.fn();
+    let home: string;
+    let root: string;
+
+    beforeEach(async () => {
+      await _pairForTest("ownerA__1234567890");
+      _setPiForTest({ sendUserMessage: wake, sendMessage: vi.fn() });
+      home = mkdtempSync(join(tmpdir(), "file-attachments-"));
+      root = join(home, ".pi", "remote", "uploads");
+      vi.stubEnv("REMOTE_PI_HOME", home);
+      relayRef.current!.send.mockClear();
+    });
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+    });
+
+    async function deliver(files: unknown, text = "", images?: { data: string; mime: string }[]) {
+      _routeClientMessageFrom(
+        { send } as unknown as Parameters<typeof _routeClientMessageFrom>[0],
+        { type: "user_message", id: "../../client", text, images, files: files as typeof file[], streaming_behavior: "steer" },
+        { ...makeMockCtx(), sessionManager: { getSessionId: () => "s/e!ssion" } } as ExtensionContext,
+      );
+      await new Promise<void>((done) => setImmediate(done));
+      return relayRef.current!.send.mock.calls.map(([raw]) => decodeSentCt(raw).inner)
+        .filter((msg) => msg.type === "user_message");
+    }
+
+    test("a file-only prompt cannot be overtaken by a following text prompt", () => {
+      const sender = { send } as unknown as Parameters<typeof _routeClientMessageFrom>[0];
+      const ctx = makeMockCtx() as ExtensionContext;
+      _routeClientMessageFrom(sender, { type: "user_message", id: "first", files: [file], text: "" }, ctx);
+      _routeClientMessageFrom(sender, { type: "user_message", id: "second", text: "next" }, ctx);
+      expect(wake.mock.calls.map(([text]) => text)).toEqual([expect.stringContaining(header), "next"]);
+    });
+
+    test("synchronous agent rejection removes only the rejected batch", async () => {
+      await deliver([file]);
+      const session = join(root, "session");
+      const saved = readdirSync(session);
+      expect(saved).toHaveLength(1);
+      wake.mockImplementationOnce(() => { throw new Error("not available"); });
+      relayRef.current!.send.mockClear();
+      expect(await deliver([file, file])).toEqual([]);
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ code: "internal_error", in_reply_to: "../../client" }));
+      expect(readdirSync(session)).toEqual(saved);
+      expect(readFileSync(join(session, saved[0], file.name), "utf8")).toBe("ABC");
+    });
+
+    test("case and Unicode aliases get distinct names before exclusive writes", async () => {
+      const names = ["Notes.md", "notes.md", "café.md", "cafe\u0301.md"];
+      const [echo] = await deliver(names.map((name) => ({ ...file, name })));
+      expect((echo.files as { name: string }[]).map((ref) => ref.name)).toEqual([
+        "Notes.md", "notes-1.md", "café.md", "cafe\u0301-1.md",
+      ]);
+    });
+
+    test("relative paths remain literal; Windows absolute references also round-trip", () => {
+      for (const path of ["relative/log.txt", "C:\\reports\\log.txt"]) {
+        const ref = { path, name: "log.txt", mime: "text/plain", size: 3 };
+        const text = `${header}\n[remote-pi file] ${JSON.stringify(ref)}`;
+        expect(_mapAgentMessagesToEvents([{ role: "user", content: text }])[0]).toEqual({
+          ts: 0, id: "sync_0", type: "user_input",
+          ...(path.startsWith("C:") ? { text: "", files: [ref] } : { text }),
+        });
+      }
+    });
+
+    test("private bounded basenames, file-only SDK text and metadata-only echo to both owners", async () => {
+      await _pairAdditionalForTest("ownerB__abcdefghij", "Android");
+      const names = ["../../x", "a/b", "..", "", "a\\b", "\u0000c\n.txt", "c.txt", "界".repeat(100) + ".txt"];
+      const echoes = await deliver(names.map((name) => ({ ...file, name })));
+      expect(echoes).toHaveLength(2);
+      const session = join(root, "session");
+      const [leaf] = readdirSync(session);
+      expect(leaf).toMatch(/^\d{8}-\d{6}-[a-f0-9-]{36}$/);
+      const dir = join(session, leaf);
+      const files = ["x", "b", "file", "file-1", "b-1", "c.txt", "c-1.txt", "界".repeat(65) + ".txt"]
+        .map((name) => ({ path: join(dir, name), name, mime: file.mime, size: 3 }));
+      for (const ref of files) {
+        expect(readFileSync(ref.path, "utf8")).toBe("ABC");
+        if (process.platform !== "win32") expect(statSync(ref.path).mode & 0o777).toBe(0o600);
+      }
+      if (process.platform !== "win32") {
+        for (const path of [root, session, dir]) expect(statSync(path).mode & 0o777).toBe(0o700);
+      }
+      for (const echo of echoes) {
+        expect(echo).toEqual({ type: "user_message", text: "", id: "../../client", streaming_behavior: "steer", files });
+      }
+      const text = [header, ...files.map((ref) => `[remote-pi file] ${JSON.stringify(ref)}`)].join("\n");
+      expect(wake).toHaveBeenCalledWith(text, { deliverAs: "steer" });
+      expect(_getPendingSteerIdsForTest(text)).toContain("../../client");
+      expect(_mapAgentMessagesToEvents([{ role: "user", content: text }])[0]).toMatchObject({ text: "", files });
+    });
+
+    test("images precede caption and block, history restores both kinds of attachment", async () => {
+      const images = [{ mime: "image/png", data: "QUJD" }];
+      const [echo] = await deliver([file], "read it", images);
+      expect(echo).toMatchObject({ text: "read it", images });
+      const ref = (echo.files as unknown[])[0];
+      const content = [
+        { type: "image", mimeType: "image/png", data: "QUJD" },
+        { type: "text", text: `read it\n\n${header}\n[remote-pi file] ${JSON.stringify(ref)}` },
+      ];
+      expect(wake).toHaveBeenCalledWith(content, { deliverAs: "steer" });
+      expect(_mapAgentMessagesToEvents([{ role: "user", content }])[0])
+        .toMatchObject({ text: "read it", images, files: [ref] });
+    });
+
+    test("malformed or non-terminal blocks stay literal", () => {
+      const line = '[remote-pi file] {"path":"/a","name":"a","mime":"text/plain","size":3}';
+      for (const text of [`${header}\n${line}\nmore`, `${header}\n${line}\n[remote-pi file] bad`,
+        `${header}\n[remote-pi file] {}`, `almost ${header}\n${line}`, `${header}!\n${line}`]) {
+        expect(_mapAgentMessagesToEvents([{ role: "user", content: text }])[0])
+          .toEqual({ ts: 0, id: "sync_0", type: "user_input", text });
+      }
+    });
+
+    test("rejects malformed entries and cumulative overflow before any write, echo, or agent wake", async () => {
+      for (const files of [null, {}, [file, { ...file, data: "QUJD!" }], [{ ...file, mime: 1 }],
+        [file, { ...file, data: Buffer.alloc(4 * 1024 * 1024).toString("base64") }]]) {
+        send.mockClear();
+        expect(await deliver(files)).toEqual([]);
+        expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: "error", in_reply_to: "../../client", code: "attachment_invalid" }));
+      }
+      expect(wake).not.toHaveBeenCalled();
+      expect(existsSync(root)).toBe(false);
+    });
+
+    test.runIf(process.platform !== "win32")("rejects a symlink in the upload tree", async () => {
+      const target = join(home, "outside");
+      mkdirSync(target);
+      mkdirSync(root, { recursive: true });
+      symlinkSync(target, join(root, "session"), "dir");
+      expect(await deliver([file])).toEqual([]);
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ code: "attachment_failed" }));
+      expect(wake).not.toHaveBeenCalled();
+      expect(readdirSync(target)).toEqual([]);
+    });
+
+    test("exclusive write failure rolls back the entire batch", async () => {
+      const write = fs.writeFileSync;
+      const spy = vi.spyOn(fs, "writeFileSync").mockImplementationOnce(write).mockImplementationOnce(() => {
+        throw new Error("disk full");
+      });
+      try {
+        expect(await deliver([file, file])).toEqual([]);
+        expect(spy).toHaveBeenNthCalledWith(2, expect.any(String), expect.any(Buffer), { flag: "wx", mode: 0o600 });
+      } finally { spy.mockRestore(); }
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: "error", in_reply_to: "../../client", code: "attachment_failed" }));
+      expect(wake).not.toHaveBeenCalled();
+      expect(existsSync(root)).toBe(false);
     });
   });
 

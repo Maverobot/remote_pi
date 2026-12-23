@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:app/data/files/file_picker_service.dart';
 import 'package:app/data/local/records/message_record.dart';
 import 'package:app/data/local/records/runtime_record.dart';
 import 'package:app/data/preferences/preferences.dart';
@@ -372,14 +373,25 @@ class ChatViewModel extends ViewModel<ChatState> {
 
   // --- Commands (writer = SyncService; lifecycle = ConnectionManager) ---
 
-  Future<void> sendMessage(
+  Future<void>? sendMessage(
     String text, {
     List<MessageImage> images = const [],
-  }) => _sync.sendMessage(
-    text,
-    images: images,
-    streamingBehavior: isWorking ? UserMessageStreamingBehavior.steer : null,
-  );
+    List<PickedFile> files = const [],
+  }) {
+    if (_disposed ||
+        _bootstrapping ||
+        _activePeer == null ||
+        _sync.activeEpk != _activePeer!.remoteEpk ||
+        _sync.activeRoomId != _activeRoomId) {
+      return null;
+    }
+    return _sync.sendMessage(
+      text,
+      images: images,
+      files: files,
+      streamingBehavior: isWorking ? UserMessageStreamingBehavior.steer : null,
+    );
+  }
 
   Future<void> cancel(String targetId) => _sync.cancel(targetId);
 

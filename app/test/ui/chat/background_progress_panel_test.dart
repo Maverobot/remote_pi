@@ -172,7 +172,7 @@ void main() {
                           ),
                         ),
                       ),
-                      InputBar(onSend: (_) {}),
+                      InputBar(onSend: (_) => true),
                     ],
                   ),
                 ),

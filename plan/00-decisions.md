@@ -75,6 +75,7 @@ Numeração `00-` é proposital: este arquivo carrega antes dos planos numerados
 | ~~**Rename em 3 níveis**~~ | ~~Peer no Keychain (local), Projeto em `~/.pi/remote/projects.json` (sincroniza p/ outros celulares pareados), Sessão no metadata JSONL (sincroniza bidirecionalmente com a CLI)~~ (revertida 2026-05-18) |
 | **Rename apenas do pareamento** | Local no Keychain/Keystore do mobile. Nome default = cwd onde o Pi rodou (ex: `remote_pi · feature/protocol`). Sem 3 níveis. |
 | **Trabalho paralelo** | Emerge da arquitetura: N Pi processes pareados = N sessões no app. App mostra todas com swipe entre elas |
+| **Fork: arquivos genéricos (2026-12-22)** | Revoga a exclusão de arquivos genéricos do `plan/30`. O app anexa arquivos inline (~2 MiB no total) com um seletor nativo no Android (nome original, leitura limitada) e `file_selector` no iOS, e usa `mime` como fallback de tipo; a extensão salva em `~/.pi/remote/uploads/`, fora do repositório, sem limpeza automática. |
 | **Switcher por gesto** | Recomendação UX: swipe da borda esquerda alterna entre últimos N pareamentos |
 
 ## Approval / segurança operacional

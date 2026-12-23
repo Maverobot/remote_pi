@@ -1,6 +1,7 @@
 // ignore_for_file: lines_longer_than_80_chars
 
 import 'package:app/domain/background_progress.dart';
+import 'package:app/domain/session_state.dart' show MessageFile;
 import 'thinking.dart';
 
 // ---------------------------------------------------------------------------
@@ -435,6 +436,32 @@ class WireImage {
   int get hashCode => Object.hash(data, mime);
 }
 
+class WireFile {
+  final String name;
+  final String mime;
+  final String data;
+  const WireFile({required this.name, required this.mime, required this.data});
+
+  Map<String, dynamic> toJson() => {'name': name, 'mime': mime, 'data': data};
+}
+
+/// Echo and history carry only the host's metadata, never file bytes.
+typedef WireFileRef = MessageFile;
+
+List<WireFileRef> _wireFiles(Object? raw) {
+  if (raw is! List) return const [];
+  return List.unmodifiable([
+    for (final item in raw)
+      if (item case {
+        'name': String name,
+        'mime': String mime,
+        'size': int size,
+        'path': String path,
+      } when size >= 0)
+        WireFileRef(name: name, mime: mime, size: size, path: path),
+  ]);
+}
+
 enum UserMessageStreamingBehavior {
   steer;
 
@@ -463,13 +490,16 @@ class UserMessage extends ClientMessage {
 
   /// Ordered attached images. Omitted entirely when empty (retro-compat).
   final List<WireImage>? images;
+  final List<WireFile> files;
 
   UserMessage({
     required this.id,
     required this.text,
     this.streamingBehavior,
     List<WireImage>? images,
-  }) : images = images == null ? null : List.unmodifiable(images);
+    List<WireFile> files = const [],
+  }) : images = images == null ? null : List.unmodifiable(images),
+       files = List.unmodifiable(files);
 
   @override
   Map<String, dynamic> toJson() => {
@@ -480,6 +510,7 @@ class UserMessage extends ClientMessage {
       'streaming_behavior': streamingBehavior!.wireValue,
     if (images != null && images!.isNotEmpty)
       'images': images!.map((i) => i.toJson()).toList(),
+    if (files.isNotEmpty) 'files': files.map((f) => f.toJson()).toList(),
   };
 }
 
@@ -1221,13 +1252,16 @@ class UserInput extends ServerMessage {
 
   /// Ordered echoed-back images (the Pi rebroadcasts `images`).
   final List<WireImage> images;
+  final List<WireFileRef> files;
 
   UserInput({
     required this.id,
     required this.text,
     this.streamingBehavior,
     List<WireImage> images = const [],
-  }) : images = List.unmodifiable(images);
+    List<WireFileRef> files = const [],
+  }) : images = List.unmodifiable(images),
+       files = List.unmodifiable(files);
 
   factory UserInput.fromJson(Map<String, dynamic> j) => UserInput(
     id: j['id'] as String,
@@ -1236,6 +1270,7 @@ class UserInput extends ServerMessage {
       j['streaming_behavior'] as String?,
     ),
     images: _wireImages(j['images']),
+    files: _wireFiles(j['files']),
   );
 }
 
@@ -1332,6 +1367,7 @@ sealed class SessionHistoryEvent {
         id: j['id'] as String,
         text: j['text'] as String,
         images: _wireImages(j['images']),
+        files: _wireFiles(j['files']),
       ),
       'tool_request' => ToolRequestEvt(
         ts: ts,
@@ -1369,12 +1405,14 @@ class UserInputEvt extends SessionHistoryEvent {
   /// Ordered images replayed from history. Bytes always travel inline so the
   /// bubble reconstructs on cold start / reconnect.
   final List<WireImage> images;
+  final List<WireFileRef> files;
 
   const UserInputEvt({
     required super.ts,
     required this.id,
     required this.text,
     this.images = const [],
+    this.files = const [],
   });
 }
 
@@ -1512,7 +1550,13 @@ class ModelsList extends ServerMessage {
   /// resolved). `null` is honest absence — the UI should fall back to
   /// the cached `model_select` event from the rooms layer.
   final WireModel? current;
-  ModelsList({required this.inReplyTo, required this.models, this.current});
+  final List<String> features;
+  ModelsList({
+    required this.inReplyTo,
+    required this.models,
+    this.current,
+    this.features = const [],
+  });
 
   factory ModelsList.fromJson(Map<String, dynamic> j) {
     final list = (j['models'] as List<dynamic>? ?? const <dynamic>[])
@@ -1522,6 +1566,8 @@ class ModelsList extends ServerMessage {
     return ModelsList(
       inReplyTo: j['in_reply_to'] as String,
       models: list,
+      features:
+          (j['features'] as List?)?.whereType<String>().toList() ?? const [],
       current: cur is Map<String, dynamic> ? WireModel.fromJson(cur) : null,
     );
   }

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:app/data/preferences/preferences.dart';
 import 'package:app/domain/session_state.dart';
 import 'package:app/domain/thinking.dart';
@@ -117,29 +119,44 @@ class _ChatPageState extends State<ChatPage> {
               _RevokedBanner(onRePair: () => context.go('/pair')),
             Expanded(
               child: LayoutBuilder(
-                builder: (context, constraints) => Column(
+                builder: (context, viewport) => Column(
                   children: [
-                    Expanded(child: _buildBody(context, state, vm)),
-                    if (state is ChatReady &&
-                        (state.backgroundProgress?.visible ?? false))
-                      // The composer is measured first by the outer Column.
-                      // Bound the entire panel to the space actually left over.
-                      ConstrainedBox(
-                        constraints: BoxConstraints(
-                          maxHeight: constraints.maxHeight / 2,
-                        ),
-                        child: BackgroundProgressPanel(
-                          key: ValueKey(
-                            '${state.backgroundProgress!.sessionId}:${state.backgroundProgress!.epoch}',
-                          ),
-                          progress: state.backgroundProgress!,
+                    Expanded(
+                      child: LayoutBuilder(
+                        builder: (context, constraints) => Column(
+                          children: [
+                            Expanded(child: _buildBody(context, state, vm)),
+                            if (state is ChatReady &&
+                                (state.backgroundProgress?.visible ?? false))
+                              // The composer is measured first by the outer Column.
+                              // Bound the entire panel to the space actually left over.
+                              ConstrainedBox(
+                                constraints: BoxConstraints(
+                                  maxHeight: constraints.maxHeight / 2,
+                                ),
+                                child: BackgroundProgressPanel(
+                                  key: ValueKey(
+                                    '${state.backgroundProgress!.sessionId}:${state.backgroundProgress!.epoch}',
+                                  ),
+                                  progress: state.backgroundProgress!,
+                                ),
+                              ),
+                          ],
                         ),
                       ),
+                    ),
+                    // Reserve the input row first; previews can scroll in
+                    // what remains above the keyboard and below the header.
+                    ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxHeight: viewport.maxHeight,
+                      ),
+                      child: _buildInput(context, state, vm),
+                    ),
                   ],
                 ),
               ),
             ),
-            _buildInput(context, state, vm),
           ],
         ),
       ),
@@ -502,41 +519,55 @@ class _ChatPageState extends State<ChatPage> {
       voice: context.read<VoiceInputViewModel>(),
       onVoiceHint: (hint) => _handleVoiceHint(context, hint),
       onVoiceFailure: (code) => _handleVoiceFailure(context, code),
-      // Image attachments are captured and cleared atomically so the ordered
-      // list rides along with the optional caption. InputBar owns vision,
-      // picking, and ten-image cap gating.
       attachment: context.read<AttachmentViewModel>(),
       onOpenAttach: actionsEnabled
-          ? () => _openAttach(context, context.read<AttachmentViewModel>())
+          ? (text) =>
+                _openAttach(context, context.read<AttachmentViewModel>(), text)
           : null,
       onSend: (text) {
-        final images = context.read<AttachmentViewModel>().takeImagesForSend();
-        vm.sendMessage(text, images: images);
+        final attachment = context.read<AttachmentViewModel>();
+        final attached = attachment.prepareForSend();
+        final sending = vm.sendMessage(
+          text,
+          images: attached.images,
+          files: attached.files,
+        );
+        if (sending == null) return false;
+        unawaited(sending);
+        attachment.clearAfterSend();
+        return true;
       },
     );
   }
 
-  /// Open the Camera/Gallery sheet and drive the picker. Captures the
+  /// Open the attachment sheet and drive the picker. Captures the
   /// messenger up front so a permission-denied hint can deep-link to Settings
   /// after the async pick.
   static Future<void> _openAttach(
     BuildContext context,
     AttachmentViewModel vm,
+    String text,
   ) async {
     final messenger = ScaffoldMessenger.of(context);
-    final source = await showAttachSheet(context);
-    if (source == null) return;
+    final source = await showAttachSheet(
+      context,
+      allowImages: vm.canAddImages,
+      allowFiles: vm.canAddFiles,
+    );
+    if (!context.mounted || source == null) return;
     AttachHint? hint;
     final sub = vm.hints.listen((h) => hint = h);
     switch (source) {
       case AttachSource.camera:
-        await vm.pickFromCamera();
+        await vm.pickFromCamera(text: text);
       case AttachSource.gallery:
-        await vm.pickFromGallery();
+        await vm.pickFromGallery(text: text);
+      case AttachSource.file:
+        await vm.pickFiles(text: text);
     }
     await Future<void>.delayed(Duration.zero); // flush the hint microtask
     await sub.cancel();
-    if (hint != null) _handleAttachHint(messenger, hint!);
+    if (messenger.mounted && hint != null) _handleAttachHint(messenger, hint!);
   }
 
   static void _handleAttachHint(
@@ -545,6 +576,10 @@ class _ChatPageState extends State<ChatPage> {
   ) {
     messenger.hideCurrentSnackBar();
     switch (hint) {
+      case AttachHint.attachmentsTooLarge:
+        messenger.showSnackBar(
+          const SnackBar(content: Text(attachmentSizeWarning)),
+        );
       case AttachHint.cameraPermissionDenied:
         messenger.showSnackBar(
           SnackBar(
@@ -562,7 +597,7 @@ class _ChatPageState extends State<ChatPage> {
       case AttachHint.pickFailed:
         messenger.showSnackBar(
           const SnackBar(
-            content: Text("Couldn't attach that image."),
+            content: Text("Couldn't add that attachment."),
             duration: Duration(seconds: 3),
             behavior: SnackBarBehavior.floating,
           ),
@@ -830,24 +865,26 @@ class _EmptyState extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = context.colors;
     return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, color: colors.muted, size: 48),
-          const SizedBox(height: 16),
-          Text(message, style: TextStyle(color: colors.muted, fontSize: 14)),
-          if (actionLabel != null && onAction != null) ...[
-            const SizedBox(height: 24),
-            FilledButton(
-              onPressed: onAction,
-              style: FilledButton.styleFrom(
-                backgroundColor: colors.accent,
-                foregroundColor: colors.onAccent,
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, color: colors.muted, size: 48),
+            const SizedBox(height: 16),
+            Text(message, style: TextStyle(color: colors.muted, fontSize: 14)),
+            if (actionLabel != null && onAction != null) ...[
+              const SizedBox(height: 24),
+              FilledButton(
+                onPressed: onAction,
+                style: FilledButton.styleFrom(
+                  backgroundColor: colors.accent,
+                  foregroundColor: colors.onAccent,
+                ),
+                child: Text(actionLabel!),
               ),
-              child: Text(actionLabel!),
-            ),
+            ],
           ],
-        ],
+        ),
       ),
     );
   }
