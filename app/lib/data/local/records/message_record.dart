@@ -18,6 +18,7 @@ class MessageRecord {
 
   /// Ordered attached images (user messages only).
   final List<MessageImage> images;
+  final int imagesOmitted;
   final List<MessageFile> files;
 
   /// Tool request+result collapsed into one row (tool messages only).
@@ -43,6 +44,7 @@ class MessageRecord {
     this.text = '',
     this.thinking,
     List<MessageImage> images = const [],
+    this.imagesOmitted = 0,
     List<MessageFile> files = const [],
     this.tool,
     this.askUser,
@@ -58,6 +60,7 @@ class MessageRecord {
     String? text,
     ThinkingObservation? thinking,
     List<MessageImage>? images,
+    int? imagesOmitted,
     List<MessageFile>? files,
     ToolEventData? tool,
     AskUserPromptData? askUser,
@@ -70,6 +73,7 @@ class MessageRecord {
     text: text ?? this.text,
     thinking: thinking ?? this.thinking,
     images: images ?? this.images,
+    imagesOmitted: imagesOmitted ?? this.imagesOmitted,
     files: files ?? this.files,
     tool: tool ?? this.tool,
     askUser: askUser ?? this.askUser,
@@ -85,10 +89,8 @@ class MessageRecord {
     'role': role.name,
     'text': thinking == null ? text : '',
     if (thinking != null) 'thinking': thinking!.toJson(),
-    if (images.isNotEmpty)
-      'images': [
-        for (final image in images) {'data': image.data, 'mime': image.mime},
-      ],
+    if (images.isNotEmpty) 'images': _imagesToJson(images),
+    if (imagesOmitted > 0) 'images_omitted': imagesOmitted,
     if (files.isNotEmpty)
       'files': [
         for (final file in files)
@@ -120,6 +122,7 @@ class MessageRecord {
       text: (j['text'] as String?) ?? '',
       thinking: ThinkingObservation.tryFromJson(j['thinking']),
       images: _imagesFromJson(j),
+      imagesOmitted: j['images_omitted'] as int? ?? 0,
       files: [
         for (final item in j['files'] as List? ?? const [])
           if (item case {
@@ -163,6 +166,7 @@ class MessageRecord {
               : UserMsgStatus.confirmed,
           steering: steering,
           images: images,
+          imagesOmitted: imagesOmitted,
           files: files,
         );
       case MsgRole.assistant:
@@ -180,6 +184,8 @@ class MessageRecord {
           status: t?.status ?? ToolEventStatus.pending,
           result: t?.result,
           error: t?.error,
+          images: t?.images ?? const [],
+          imagesOmitted: t?.imagesOmitted ?? 0,
         );
       case MsgRole.compaction:
         return CompactionMsg(id: id, summary: text, tokensBefore: tokensBefore);
@@ -200,6 +206,10 @@ class MessageRecord {
     }
   }
 }
+
+List<Map<String, String>> _imagesToJson(List<MessageImage> images) => [
+  for (final image in images) {'data': image.data, 'mime': image.mime},
+];
 
 List<MessageImage> _imagesFromJson(Map<String, dynamic> json) {
   final plural = json['images'];
@@ -233,6 +243,8 @@ class ToolEventData {
   final ToolEventStatus status;
   final dynamic result;
   final String? error;
+  final List<MessageImage> images;
+  final int imagesOmitted;
 
   const ToolEventData({
     required this.toolCallId,
@@ -241,12 +253,16 @@ class ToolEventData {
     this.status = ToolEventStatus.pending,
     this.result,
     this.error,
+    this.images = const [],
+    this.imagesOmitted = 0,
   });
 
   ToolEventData copyWith({
     ToolEventStatus? status,
     dynamic result,
     String? error,
+    List<MessageImage>? images,
+    int? imagesOmitted,
   }) => ToolEventData(
     toolCallId: toolCallId,
     tool: tool,
@@ -254,6 +270,8 @@ class ToolEventData {
     status: status ?? this.status,
     result: result ?? this.result,
     error: error ?? this.error,
+    images: images ?? this.images,
+    imagesOmitted: imagesOmitted ?? this.imagesOmitted,
   );
 
   Map<String, dynamic> toJson() => {
@@ -263,6 +281,8 @@ class ToolEventData {
     'status': status.name,
     'result': result,
     'error': error,
+    if (images.isNotEmpty) 'images': _imagesToJson(images),
+    if (imagesOmitted > 0) 'images_omitted': imagesOmitted,
   };
 
   factory ToolEventData.fromJson(Map<String, dynamic> j) => ToolEventData(
@@ -275,6 +295,8 @@ class ToolEventData {
     ),
     result: j['result'],
     error: j['error'] as String?,
+    images: _imagesFromJson(j),
+    imagesOmitted: j['images_omitted'] as int? ?? 0,
   );
 }
 

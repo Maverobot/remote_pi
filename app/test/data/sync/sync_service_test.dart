@@ -3200,6 +3200,57 @@ void main() {
     });
   }
 
+  test(
+    'tool and terminal images survive live writes and history replacement',
+    () async {
+      final s = await setup();
+      const images = [WireImage(data: 'AAAA', mime: 'image/png')];
+      const expected = [MessageImage(data: 'AAAA', mime: 'image/png')];
+      s.ch.push(UserInput(id: 'u', text: '', images: images, imagesOmitted: 1));
+      s.ch.push(ToolRequest(toolCallId: 'live', tool: 'Read', args: {}));
+      s.ch.push(
+        ToolResult(toolCallId: 'live', images: images, imagesOmitted: 2),
+      );
+      await _settle();
+      final live = messages(s.epk);
+      final user = live.first.toChatMessage() as UserMsg;
+      expect(user.images, expected);
+      expect(user.imagesOmitted, 1);
+      final tool = live.last.toChatMessage() as ToolEvent;
+      expect(tool.tool, 'Read');
+      expect(tool.images, expected);
+      expect(tool.imagesOmitted, 2);
+
+      s.ch.push(
+        SessionHistory(
+          inReplyTo: 'tool-images',
+          sessionStartedAt: 0,
+          eos: true,
+          events: const [
+            ToolResultEvt(ts: 1, toolCallId: 'standalone', images: images),
+            ToolRequestEvt(ts: 2, toolCallId: 'paired', tool: 'Read', args: {}),
+            ToolResultEvt(
+              ts: 3,
+              toolCallId: 'paired',
+              images: images,
+              imagesOmitted: 3,
+            ),
+            UserInputEvt(ts: 4, id: 'terminal', text: '', imagesOmitted: 4),
+          ],
+        ),
+      );
+      await _settle();
+      final replay = messages(s.epk);
+      expect(replay, hasLength(3));
+      expect(replay.first.tool?.images, expected);
+      expect(replay[1].tool?.images, expected);
+      expect(replay[1].tool?.imagesOmitted, 3);
+      expect(replay.last.imagesOmitted, 4);
+      s.conn.dispose();
+      s.sync.dispose();
+    },
+  );
+
   test('session_history retains every user image in stable order', () async {
     final s = await setup();
     s.ch.push(

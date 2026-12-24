@@ -185,6 +185,16 @@ turns them into the SDK's multimodal content (`ImageContent` items followed by
 the caption `TextContent`) and calls `sendUserMessage(content)`, so the model
 sees every picture plus your text.
 
+`user_input` mirrors `InputEvent.images` when a client supplies them, for
+example via RPC. In Pi's default interactive mode, pasting a clipboard image
+saves a temporary file (`pi-clipboard-…`) and inserts only its path into the
+prompt. The extension doesn't upload files from paths in prompts. The app
+shows the image when a tool such as `Read` returns it in `tool_result`, both
+live and after sync.
+
+Live input and tool updates include images in order up to a 3.5 MiB JSON
+budget. The app shows how many images were left out if the count also fits.
+
 Images can also be attached and sent while Pi is working. The message uses the
 existing steer delivery path, so it augments the active turn without replacing
 the response or its Stop target.

@@ -63,6 +63,20 @@ void main() {
     expect(find.text('my message'), findsOneWidget);
   });
 
+  testWidgets('UserBubble shows the omission note for an image-only input', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: UserBubble(UserMsg(id: 'terminal', text: '', imagesOmitted: 1)),
+        ),
+      ),
+    );
+    expect(find.text('1 image not shown (too large)'), findsOneWidget);
+    expect(find.byType(SelectableText), findsNothing);
+  });
+
   testWidgets('pending steer bubble shows steering label', (tester) async {
     await tester.pumpWidget(
       MaterialApp(

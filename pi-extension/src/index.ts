@@ -920,6 +920,10 @@ let _messageBuffer: BufferMsg[] = [];
 let _messageBufferCompactionIds = new Set<string>();
 let _messageBufferSession: { id: string; reset: boolean } | undefined;
 
+// One tool result, shared by the live broadcast and the history mapper so
+// live == re-sync.
+type ToolCompletion = { toolCallId: string; ts: number; isError: boolean; text: string; images: WireImage[] };
+
 // Another extension can start a turn before our session_start runs. Seed
 // before recording any live source positions, not just at session_start.
 function _seedMessageBuffer(ctx?: ExtensionContext, { retryEmpty = false } = {}): string | undefined {
@@ -2659,7 +2663,7 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
     if (event.source === "extension") return;
     const turnId = `local_${randomUUID()}`;
     _currentTurnId = turnId;
-    _broadcastToActive({ type: "user_input", id: turnId, text: event.text });
+    _broadcastWithImages({ type: "user_input", id: turnId, text: event.text }, _imagesFromContent(event.images));
     return undefined;
   });
 
@@ -2746,15 +2750,13 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
 
   pi.on("tool_execution_end", (event) => {
     if (!_anyPeerActive()) return;
-    // Stringify like the history mapper (same helper) so the live text == what
-    // a session_sync replays for this tool. Raw `String(event.result)` turned
-    // a content-array/object into "[object Object]" and the success branch sent
-    // the object unstringified — both diverging from re-sync.
-    const text = _stringifyToolResult(event.result);
-    const msg: ServerMessage = event.isError
-      ? { type: "tool_result", tool_call_id: event.toolCallId, error: text }
-      : { type: "tool_result", tool_call_id: event.toolCallId, result: text };
-    _broadcastToActive(msg);
+    // Same helpers as the history mapper so the live result == re-sync.
+    const completion: ToolCompletion = {
+      toolCallId: event.toolCallId, ts: Date.now(), isError: event.isError,
+      text: _stringifyToolResult(event.result),
+      images: _imagesFromContent(event.result?.content ?? event.result),
+    };
+    _broadcastWithImages(_toolResultMessage(completion), completion.images);
   });
 
   // Cumulative session buffer fed via `message_end`, which fires once per
@@ -5395,8 +5397,10 @@ function _sendSessionHistory(
       if (!(err instanceof ThinkingPayloadTooLarge) || !events.length) throw err;
       // Preserve the newest suffix, then try the final caption without images.
       const oldest = events[0]!;
-      if (events.length === 1 && oldest.type === "user_input" && oldest.images) delete oldest.images;
-      else events.shift();
+      if (events.length === 1 && (oldest.type === "user_input" || oldest.type === "tool_result") && oldest.images) {
+        oldest.images_omitted = oldest.images.length;
+        delete oldest.images;
+      } else events.shift();
       limit = events.length;
       truncated = true;
       continue;
@@ -5646,7 +5650,7 @@ function _stringifyToolResult(value: unknown): string {
 /**
  * Plan/30: extract `ImageContent` blocks ({type:"image", data, mimeType}) from
  * an SDK message's content and map them to the wire shape (`mimeType` → `mime`).
- * Used by the history mapper so a re-synced image bubble keeps its bytes —
+ * Used by the history mapper and the live terminal/tool mirrors, because
  * `_stringifyContent` only pulls text and would otherwise drop the image.
  */
 function _imagesFromContent(content: unknown): WireImage[] {
@@ -5660,6 +5664,48 @@ function _imagesFromContent(content: unknown): WireImage[] {
     }
   }
   return out;
+}
+
+function _toolResultMessage({ toolCallId, isError, text }: ToolCompletion): Extract<ServerMessage, { type: "tool_result" }> {
+  return isError
+    ? { type: "tool_result", tool_call_id: toolCallId, error: text }
+    : { type: "tool_result", tool_call_id: toolCallId, result: text };
+}
+
+function _toolResultEvent(completion: ToolCompletion): SessionHistoryEvent {
+  const { ts, images } = completion;
+  return { ts, ..._toolResultMessage(completion), ...(images.length ? { images } : {}) };
+}
+
+// The relay estimates decoded JSON bytes from ct.length * 3 / 4 (4 MiB).
+// Leave headroom on live mirrors; history has its own whole-frame trim loop.
+const LIVE_IMAGE_JSON_LIMIT = 3.5 * 1024 * 1024;
+
+function _broadcastWithImages(
+  msg: Extract<ServerMessage, { type: "user_input" | "tool_result" }>,
+  images: WireImage[],
+): void {
+  if (images.length) {
+    // Measure the UTF-8 envelope once. Never stringify a huge image just to
+    // discover it cannot fit, and reserve the count if this is a partial set.
+    let bytes = Buffer.byteLength(JSON.stringify({ ...msg, images: [] }));
+    let kept = 0;
+    for (const image of images) {
+      if (bytes + image.data.length + image.mime.length > LIVE_IMAGE_JSON_LIMIT) break;
+      bytes += Buffer.byteLength(JSON.stringify(image)) + (kept ? 1 : 0);
+      const remaining = images.length - kept - 1;
+      const noteBytes = remaining ? `,"images_omitted":${remaining}`.length : 0;
+      if (bytes + noteBytes > LIVE_IMAGE_JSON_LIMIT) break;
+      kept++;
+    }
+    if (kept) msg.images = images.slice(0, kept);
+    if (kept < images.length) {
+      msg.images_omitted = images.length - kept;
+      // When no image fits, even the count can push a deliverable text frame over budget.
+      if (Buffer.byteLength(JSON.stringify(msg)) > LIVE_IMAGE_JSON_LIMIT) delete msg.images_omitted;
+    }
+  }
+  _broadcastToActive(msg);
 }
 
 /**
@@ -5735,14 +5781,10 @@ export function _mapAgentMessagesToEvents(
         }
       }
     } else if (m.role === "toolResult") {
-      // Same helper as the live `tool_execution_end` broadcast → live == re-sync.
-      const text = _stringifyToolResult(m.content);
-      const tcid = String(m.toolCallId ?? "");
-      events.push(
-        m.isError
-          ? { ts, type: "tool_result", tool_call_id: tcid, error: text }
-          : { ts, type: "tool_result", tool_call_id: tcid, result: text },
-      );
+      events.push(_toolResultEvent({
+        toolCallId: String(m.toolCallId ?? ""), ts, isError: !!m.isError,
+        text: _stringifyToolResult(m.content), images: _imagesFromContent(m.content),
+      }));
     }
     for (let i = before; i < events.length; i++) sourceIndices?.push(source);
   }

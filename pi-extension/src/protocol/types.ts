@@ -205,15 +205,9 @@ export type ClientMessage =
   // pi-ask's structured answer so multi/preview/notes survive the round-trip.
   | ExtensionUiResponseWire;
 
-/**
- * Plan/30 — one inline image attachment on a `user_message`. Mirrors the
- * SDK's `ImageContent` ({@link https }) split across the wire: `data` is the
- * base64-encoded (compressed) image bytes, `mime` its content type
- * (e.g. `"image/jpeg"`). The Pi maps `{ data, mime }` → the SDK's
- * `{ type:"image", data, mimeType }` before handing it to the model.
- */
+/** Inline SDK ImageContent on user messages, terminal inputs and tool results. */
 export interface WireImage {
-  /** Base64-encoded image bytes (compressed app-side). */
+  /** Base64-encoded image bytes. */
   data: string;
   /** MIME type, e.g. `"image/jpeg"`. Maps to the SDK's `mimeType`. */
   mime: string;
@@ -251,7 +245,7 @@ export type ErrorCode = KnownErrorCode | (string & {});
 export type SessionHistoryEvent =
   // Plan/30: `images` replayed in history so a re-sync rebuilds the image
   // bubble (the bytes live in `_messageBuffer`). Omitted on text-only inputs.
-  | { ts: number; type: "user_input"; id: string; text: string; images?: WireImage[]; files?: WireFileRef[] }
+  | { ts: number; type: "user_input"; id: string; text: string; images?: WireImage[]; images_omitted?: number; files?: WireFileRef[] }
   | {
       ts: number;
       type: "tool_request";
@@ -265,6 +259,8 @@ export type SessionHistoryEvent =
       tool_call_id: string;
       result?: unknown;
       error?: string;
+      images?: WireImage[];
+      images_omitted?: number;
     }
   | {
       ts: number;
@@ -339,7 +335,7 @@ export type ServerMessage =
       hostname?: string;
     }
   | { type: "pair_error"; in_reply_to: string; code: PairErrorCode; message: string }
-  | { type: "user_input"; id: string; text: string; streaming_behavior?: StreamingBehavior }
+  | { type: "user_input"; id: string; text: string; images?: WireImage[]; images_omitted?: number; streaming_behavior?: StreamingBehavior }
   // Echo of an app-originated user_message, broadcast by the Pi to every
   // connected owner (including the sender). Source-of-truth model: each
   // app waits for this echo to render the message it sent, so all owners
@@ -365,7 +361,7 @@ export type ServerMessage =
   // re-sync). `tokens_before` is the pre-compaction token count.
   | { type: "compaction"; summary: string; tokens_before: number; ts?: number }
   | { type: "tool_request"; tool_call_id: string; tool: string; args: Record<string, unknown> }
-  | { type: "tool_result"; tool_call_id: string; result?: unknown; error?: string }
+  | { type: "tool_result"; tool_call_id: string; result?: unknown; error?: string; images?: WireImage[]; images_omitted?: number }
   | { type: "error"; in_reply_to?: string; code: ErrorCode; message: string }
   | { type: "cancelled"; in_reply_to: string; target_id: string }
   | { type: "pong"; in_reply_to: string; background_progress?: BackgroundProgressWire; thinking?: ThinkingSnapshotWire }

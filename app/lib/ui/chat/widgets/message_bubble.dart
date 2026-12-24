@@ -37,7 +37,7 @@ class UserBubble extends StatelessWidget {
           children: [
             if (images.isNotEmpty ||
                 message.text.isNotEmpty ||
-                message.files.isEmpty)
+                (message.files.isEmpty && message.imagesOmitted == 0))
               Opacity(
                 opacity: isPending ? 0.6 : 1.0,
                 child: images.isNotEmpty
@@ -66,6 +66,8 @@ class UserBubble extends StatelessWidget {
                         ),
                       ),
               ),
+            if (message.imagesOmitted > 0)
+              ImagesOmittedNote(message.imagesOmitted),
             for (final file in message.files)
               Padding(
                 padding: const EdgeInsets.only(top: 4),

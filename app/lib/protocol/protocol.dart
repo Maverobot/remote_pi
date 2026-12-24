@@ -415,7 +415,7 @@ sealed class ClientMessage {
   Map<String, dynamic> toJson();
 }
 
-/// One image carried inline in the ordered `user_message.images` array.
+/// One image carried inline in an ordered user or tool `images` array.
 /// Mirrors `WireImage` in `pi-extension/src/protocol/types.ts` and the SDK's
 /// `ImageContent`. The relay forwards it opaquely inside the existing `ct`.
 class WireImage {
@@ -1014,12 +1014,22 @@ class ToolResult extends ServerMessage {
   final String toolCallId;
   final dynamic result;
   final String? error;
-  ToolResult({required this.toolCallId, this.result, this.error});
+  final List<WireImage> images;
+  final int imagesOmitted;
+  ToolResult({
+    required this.toolCallId,
+    this.result,
+    this.error,
+    List<WireImage> images = const [],
+    this.imagesOmitted = 0,
+  }) : images = List.unmodifiable(images);
 
   factory ToolResult.fromJson(Map<String, dynamic> j) => ToolResult(
     toolCallId: j['tool_call_id'] as String,
     result: j['result'],
     error: j['error'] as String?,
+    images: _wireImages(j['images']),
+    imagesOmitted: _imagesOmitted(j['images_omitted']),
   );
 }
 
@@ -1157,9 +1167,8 @@ class PairOk extends ServerMessage {
   }
 }
 
-/// Mirror of user input typed directly in the Pi's terminal (or injected via
-/// RPC). The Pi emits this so the app can show what was sent even though it
-/// did not originate from the app's own [UserMessage] flow.
+int _imagesOmitted(Object? raw) => raw is int && raw > 0 ? raw : 0;
+
 List<WireImage> _wireImages(dynamic raw) {
   if (raw is! List) return const [];
   final images = <WireImage>[];
@@ -1250,14 +1259,16 @@ class UserInput extends ServerMessage {
   /// for steering).
   final UserMessageStreamingBehavior? streamingBehavior;
 
-  /// Ordered echoed-back images (the Pi rebroadcasts `images`).
+  /// Ordered images from the terminal or an app-originated echo.
   final List<WireImage> images;
+  final int imagesOmitted;
   final List<WireFileRef> files;
 
   UserInput({
     required this.id,
     required this.text,
     this.streamingBehavior,
+    this.imagesOmitted = 0,
     List<WireImage> images = const [],
     List<WireFileRef> files = const [],
   }) : images = List.unmodifiable(images),
@@ -1270,6 +1281,7 @@ class UserInput extends ServerMessage {
       j['streaming_behavior'] as String?,
     ),
     images: _wireImages(j['images']),
+    imagesOmitted: _imagesOmitted(j['images_omitted']),
     files: _wireFiles(j['files']),
   );
 }
@@ -1367,6 +1379,7 @@ sealed class SessionHistoryEvent {
         id: j['id'] as String,
         text: j['text'] as String,
         images: _wireImages(j['images']),
+        imagesOmitted: _imagesOmitted(j['images_omitted']),
         files: _wireFiles(j['files']),
       ),
       'tool_request' => ToolRequestEvt(
@@ -1380,6 +1393,8 @@ sealed class SessionHistoryEvent {
         toolCallId: j['tool_call_id'] as String,
         result: j['result'],
         error: j['error'] as String?,
+        images: _wireImages(j['images']),
+        imagesOmitted: _imagesOmitted(j['images_omitted']),
       ),
       'agent_message' => AgentMessageEvt(
         ts: ts,
@@ -1405,6 +1420,7 @@ class UserInputEvt extends SessionHistoryEvent {
   /// Ordered images replayed from history. Bytes always travel inline so the
   /// bubble reconstructs on cold start / reconnect.
   final List<WireImage> images;
+  final int imagesOmitted;
   final List<WireFileRef> files;
 
   const UserInputEvt({
@@ -1412,6 +1428,7 @@ class UserInputEvt extends SessionHistoryEvent {
     required this.id,
     required this.text,
     this.images = const [],
+    this.imagesOmitted = 0,
     this.files = const [],
   });
 }
@@ -1432,11 +1449,15 @@ class ToolResultEvt extends SessionHistoryEvent {
   final String toolCallId;
   final dynamic result;
   final String? error;
+  final List<WireImage> images;
+  final int imagesOmitted;
   const ToolResultEvt({
     required super.ts,
     required this.toolCallId,
     this.result,
     this.error,
+    this.images = const [],
+    this.imagesOmitted = 0,
   });
 }
 

@@ -509,6 +509,51 @@ void main() {
       expect(msg.images.last.mime, 'image/png');
     });
 
+    test(
+      'tool_result decodes images and omission counts live and in history',
+      () {
+        final result = {
+          'type': 'tool_result',
+          'tool_call_id': 'read',
+          'result': 'preview',
+          'images': [
+            {'data': 'FIRST', 'mime': 'image/png'},
+            {'data': 'SECOND', 'mime': 'image/jpeg'},
+          ],
+          'images_omitted': 2,
+        };
+        final live = ServerMessage.fromJson(result) as ToolResult;
+        final replay =
+            SessionHistoryEvent.fromJson({...result, 'ts': 1}) as ToolResultEvt;
+        expect(live.images, const [
+          WireImage(data: 'FIRST', mime: 'image/png'),
+          WireImage(data: 'SECOND', mime: 'image/jpeg'),
+        ]);
+        expect(live.imagesOmitted, 2);
+        expect(replay.images, live.images);
+        expect(replay.imagesOmitted, 2);
+        expect(replay.result, 'preview');
+      },
+    );
+
+    test(
+      'user_input can report omissions without images live and in history',
+      () {
+        final input = {
+          'type': 'user_input',
+          'id': 'terminal',
+          'text': '',
+          'images_omitted': 1,
+        };
+        final live = ServerMessage.fromJson(input) as UserInput;
+        final replay =
+            SessionHistoryEvent.fromJson({...input, 'ts': 1}) as UserInputEvt;
+        expect(live.images, isEmpty);
+        expect(live.imagesOmitted, 1);
+        expect(replay.imagesOmitted, 1);
+      },
+    );
+
     test('user_message echo with steer behavior parses on UserInput', () {
       final msg =
           ServerMessage.fromJson({

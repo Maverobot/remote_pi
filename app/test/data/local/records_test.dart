@@ -131,6 +131,20 @@ void main() {
       },
     );
 
+    test('legacy ToolEventData without images still loads', () {
+      final tool = ToolEventData.fromJson({
+        'tool_call_id': 'tc1',
+        'tool': 'Read',
+        'status': 'completed',
+        'result': 'old text',
+      });
+      expect(tool.result, 'old text');
+      expect(tool.images, isEmpty);
+      expect(tool.imagesOmitted, 0);
+      expect(tool.toJson(), isNot(contains('images')));
+      expect(tool.toJson(), isNot(contains('images_omitted')));
+    });
+
     test('MessageRecord (tool) survives roundtrip', () {
       final r = MessageRecord(
         id: 'tc1',

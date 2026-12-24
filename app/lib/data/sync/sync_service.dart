@@ -844,6 +844,7 @@ class SyncService extends Service {
         :final id,
         :final text,
         :final images,
+        :final imagesOmitted,
         :final files,
         :final streamingBehavior,
       ):
@@ -865,6 +866,7 @@ class SyncService extends Service {
           (seq, existing) => existing != null
               ? existing.copyWith(
                   pending: false,
+                  imagesOmitted: imagesOmitted,
                   files: files.isEmpty ? null : files,
                 )
               : MessageRecord(
@@ -873,10 +875,8 @@ class SyncService extends Service {
                   role: MsgRole.user,
                   text: text,
                   files: files,
-                  images: [
-                    for (final image in images)
-                      MessageImage(data: image.data, mime: image.mime),
-                  ],
+                  images: _messageImages(images),
+                  imagesOmitted: imagesOmitted,
                   ts: DateTime.now(),
                 ),
         );
@@ -917,7 +917,13 @@ class SyncService extends Service {
               ),
         );
 
-      case ToolResult(:final toolCallId, :final result, :final error):
+      case ToolResult(
+        :final toolCallId,
+        :final result,
+        :final error,
+        :final images,
+        :final imagesOmitted,
+      ):
         // ignore: discarded_futures
         _upsert(MsgRole.tool, toolCallId, (seq, existing) {
           final base =
@@ -937,6 +943,8 @@ class SyncService extends Service {
                       : ToolEventStatus.completed,
                   result: result,
                   error: error,
+                  images: _messageImages(images),
+                  imagesOmitted: imagesOmitted,
                 ),
               );
         });
@@ -1525,7 +1533,13 @@ class SyncService extends Service {
       if (eventIndex == events.length) break;
       final e = events[eventIndex];
       switch (e) {
-        case UserInputEvt(:final id, :final text, :final images, :final files):
+        case UserInputEvt(
+          :final id,
+          :final text,
+          :final images,
+          :final imagesOmitted,
+          :final files,
+        ):
           out.add(
             MessageRecord(
               id: id,
@@ -1533,10 +1547,8 @@ class SyncService extends Service {
               role: MsgRole.user,
               text: text,
               files: files,
-              images: [
-                for (final image in images)
-                  MessageImage(data: image.data, mime: image.mime),
-              ],
+              images: _messageImages(images),
+              imagesOmitted: imagesOmitted,
               ts: DateTime.fromMillisecondsSinceEpoch(e.ts),
             ),
           );
@@ -1564,7 +1576,13 @@ class SyncService extends Service {
               ),
             ),
           );
-        case ToolResultEvt(:final toolCallId, :final result, :final error):
+        case ToolResultEvt(
+          :final toolCallId,
+          :final result,
+          :final error,
+          :final images,
+          :final imagesOmitted,
+        ):
           final idx = out.lastIndexWhere(
             (m) => m.role == MsgRole.tool && m.tool?.toolCallId == toolCallId,
           );
@@ -1577,6 +1595,8 @@ class SyncService extends Service {
                 status: status,
                 result: result,
                 error: error,
+                images: _messageImages(images),
+                imagesOmitted: imagesOmitted,
               ),
             );
           } else {
@@ -1592,6 +1612,8 @@ class SyncService extends Service {
                   status: status,
                   result: result,
                   error: error,
+                  images: _messageImages(images),
+                  imagesOmitted: imagesOmitted,
                 ),
               ),
             );
@@ -2114,6 +2136,11 @@ class SyncService extends Service {
     if (raw is Map) return raw.cast<String, dynamic>();
     return <String, dynamic>{};
   }
+
+  static List<MessageImage> _messageImages(List<WireImage> images) =>
+      List.unmodifiable(
+        images.map((image) => MessageImage(data: image.data, mime: image.mime)),
+      );
 
   static String _preview(String text, List<MessageImage> images) {
     if (text.isEmpty && images.isNotEmpty) {

@@ -3012,9 +3012,51 @@ describe("user_input mirroring", () => {
     const userInputs = sent.map(decodeSentCt).filter((d) => d.inner.type === "user_input");
     expect(userInputs).toHaveLength(1);
     expect(userInputs[0]!.peer).toBe("peer-A");
-    expect(userInputs[0]!.inner).toMatchObject({ type: "user_input", text: "listar arquivos" });
-    expect(typeof userInputs[0]!.inner["id"]).toBe("string");
-    expect((userInputs[0]!.inner["id"] as string).startsWith("local_")).toBe(true);
+    expect(userInputs[0]!.inner).toEqual({
+      type: "user_input", id: expect.stringMatching(/^local_/), text: "listar arquivos",
+    });
+  });
+
+  test("a Pi clipboard path stays text until Read returns an image", async () => {
+    await _pairForTest("terminal-path");
+    const text = "/tmp/pi-clipboard-example.png";
+    captureEventHandler("input")({ type: "input", source: "interactive", text });
+    const last = () => decodeSentCt(relayRef.current!.send.mock.calls.at(-1)![0] as string).inner;
+    expect(last()).toEqual({ type: "user_input", id: expect.stringMatching(/^local_/), text });
+    captureEventHandler("tool_execution_end")({
+      type: "tool_execution_end", toolCallId: "read", toolName: "Read", isError: false,
+      result: { content: [{ type: "image", data: "AAAA", mimeType: "image/png" }] },
+    });
+    expect(last()).toMatchObject({ type: "tool_result", images: [{ data: "AAAA", mime: "image/png" }] });
+  });
+
+  test.each(["interactive", "rpc"])("%s input mirrors ordered InputEvent.images, including image-only input", async (source) => {
+    await _pairForTest("terminal-images");
+    const onInput = captureEventHandler("input");
+    onInput({ type: "input", source, text: "", images: [
+      { type: "image", data: "AAAA", mimeType: "image/png" },
+      { type: "image", data: "BBBB", mimeType: "image/jpeg" },
+    ] });
+    const { inner } = decodeSentCt(relayRef.current!.send.mock.calls.at(-1)![0] as string);
+    expect(inner).toEqual({
+      type: "user_input", id: expect.stringMatching(/^local_/), text: "",
+      images: [{ data: "AAAA", mime: "image/png" }, { data: "BBBB", mime: "image/jpeg" }],
+    });
+  });
+
+  test("terminal images stop at the first one that exceeds the live JSON budget", async () => {
+    await _pairForTest("large-terminal-images");
+    const onInput = captureEventHandler("input");
+    const image = (data: string) => ({ type: "image", data, mimeType: "image/png" });
+    const limit = 3.5 * 1024 * 1024;
+    const first = "A".repeat(3 * 1024 * 1024); // Fits decoded JSON, not a 3.5 MiB base64 ct.
+    onInput({ type: "input", source: "interactive", text: "📷".repeat(128), images: [
+      image(first), image("B".repeat(limit - first.length - 512)), image("CCCC"),
+    ] });
+    const { inner } = decodeSentCt(relayRef.current!.send.mock.calls.at(-1)![0] as string);
+    expect(Buffer.byteLength(JSON.stringify(inner))).toBeLessThanOrEqual(limit);
+    expect(inner).toMatchObject({ type: "user_input", images_omitted: 2 });
+    expect(inner.images).toEqual([{ data: first, mime: "image/png" }]);
   });
 
   test("extension input → NO user_input emitted (routeClientMessage already handles app turns)", async () => {
@@ -3323,6 +3365,69 @@ describe("tool visibility", () => {
     ])[0] as { error?: string };
     expect(histOk.result).toBe(ok?.inner.result);
     expect(histErr.error).toBe(err?.inner.error);
+  });
+
+  test("tool_result keeps ordered image blocks and text from live wrappers and history arrays", async () => {
+    await _pairForTest("tool-images");
+    const content = [
+      { type: "image", data: "AAAA", mimeType: "image/png" },
+      { type: "text", text: "preview" },
+      { type: "image", data: "BBBB", mimeType: "image/jpeg" },
+    ];
+    captureEventHandler("tool_execution_end")({
+      type: "tool_execution_end", toolCallId: "read", toolName: "Read", isError: false,
+      result: { content, details: {} },
+    });
+    const { inner } = decodeSentCt(relayRef.current!.send.mock.calls.at(-1)![0] as string);
+    expect(inner).toEqual({
+      type: "tool_result", tool_call_id: "read", result: "preview",
+      images: [{ data: "AAAA", mime: "image/png" }, { data: "BBBB", mime: "image/jpeg" }],
+    });
+    expect(_mapAgentMessagesToEvents([
+      { role: "toolResult", timestamp: 1, toolCallId: "read", content },
+    ])).toEqual([{ ts: 1, ...inner }]);
+  });
+
+  const liveLimit = 3.5 * 1024 * 1024;
+  const relayLimit = 4 * 1024 * 1024;
+  const noteBytes = Buffer.byteLength(',"images_omitted":1');
+  test.each([
+    liveLimit - noteBytes, liveLimit - noteBytes + 1, liveLimit,
+    relayLimit - relayLimit % 3, // Largest payload with padded base64 estimate <= 4 MiB.
+  ])("tool_result omission count respects the wire budget at %i image-free bytes", async (size) => {
+    await _pairForTest("tool-boundary");
+    const base = { type: "tool_result", tool_call_id: "read", result: "📷" };
+    const text = base.result + "a".repeat(size - Buffer.byteLength(JSON.stringify(base)));
+    captureEventHandler("tool_execution_end")({
+      type: "tool_execution_end", toolCallId: "read", toolName: "Read", isError: false,
+      result: { content: [
+        { type: "text", text },
+        { type: "image", data: "AAAA", mimeType: "image/png" },
+      ] },
+    });
+    const raw = relayRef.current!.send.mock.calls.at(-1)![0] as string;
+    const { ct } = JSON.parse(raw) as { ct: string };
+    const { inner } = decodeSentCt(raw);
+    const fitsNote = size + noteBytes <= liveLimit;
+    expect(ct.length * 3 / 4).toBeLessThanOrEqual(relayLimit);
+    expect(Buffer.byteLength(JSON.stringify(inner))).toBe(size + (fitsNote ? noteBytes : 0));
+    expect(inner.images_omitted).toBe(fitsNote ? 1 : undefined);
+    expect(inner.images).toBeUndefined();
+    expect(inner.result).toBe(text);
+  });
+
+  test("oversized live tool image is omitted without losing the error", async () => {
+    await _pairForTest("large-tool-image");
+    captureEventHandler("tool_execution_end")({
+      type: "tool_execution_end", toolCallId: "read", toolName: "Read", isError: true,
+      result: { content: [
+        { type: "text", text: "failed" },
+        { type: "image", data: "A".repeat(4 * 1024 * 1024), mimeType: "image/png" },
+      ] },
+    });
+    const { inner } = decodeSentCt(relayRef.current!.send.mock.calls.at(-1)![0] as string);
+    expect(Buffer.byteLength(JSON.stringify(inner))).toBeLessThanOrEqual(3.5 * 1024 * 1024);
+    expect(inner).toEqual({ type: "tool_result", tool_call_id: "read", error: "failed", images_omitted: 1 });
   });
 
   test("tool_result unwraps the live { content:[…], details } wrapper (== re-sync)", async () => {
@@ -4091,9 +4196,30 @@ describe("session sync", () => {
     ] }]);
     const history = syncHistory();
     expect(history.truncated).toBe(true);
-    expect(history.events).toEqual([{ type: "user_input", id: "sync_1", text: "caption", ts: 1 }]);
+    expect(history.events).toEqual([{ type: "user_input", id: "sync_1", text: "caption", ts: 1, images_omitted: 1 }]);
     _setMessageBufferForTest([{ role: "user", timestamp: 2, content: large }]);
     expect(syncHistory()).toMatchObject({ events: [], truncated: true, eos: true });
+  });
+
+  test("session_sync drops older events before removing oversized tool images as a last resort", async () => {
+    await _pairForTest("large-tool-owner");
+    const image = { type: "image", mimeType: "image/png", data: "A".repeat(2 * 1024 * 1024) };
+    const result = { role: "toolResult", timestamp: 2, toolCallId: "read" };
+    _setMessageBufferForTest([
+      { role: "user", timestamp: 1, content: [image] },
+      { ...result, content: [image] },
+    ]);
+    const history = syncHistory();
+    expect(history.truncated).toBe(true);
+    expect(history.events).toHaveLength(1);
+    const [event] = history.events;
+    expect(event?.type === "tool_result" && event.images?.[0]?.data.length).toBe(image.data.length);
+    _setMessageBufferForTest([{ ...result, content: [{ type: "text", text: "preview" }, image, image] }]);
+    const trimmed = syncHistory();
+    expect(trimmed.truncated).toBe(true);
+    expect(trimmed.events).toEqual([
+      { type: "tool_result", tool_call_id: "read", ts: 2, result: "preview", images_omitted: 2 },
+    ]);
   });
 
   test("session_sync skips an oversized supplement and still sends the remaining thinking", async () => {

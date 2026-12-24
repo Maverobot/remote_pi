@@ -24,8 +24,21 @@ export function thinkingFrame(snapshot: ThinkingSnapshotWire, reply = `thinking:
 
 /** Also checks the small history manifest addition at the existing transport boundary. */
 export function checkedThinkingFrame(frame: ServerMessage): ServerMessage {
+  const limit = 4 * 1024 * 1024;
+  if (frame.type === "session_history") {
+    // Avoid building a potentially enormous JSON string before the trim loop
+    // can run. Image string lengths alone give a lower bound on UTF-8 bytes.
+    let imageBytes = 0;
+    for (const event of frame.events) {
+      if (event.type !== "user_input" && event.type !== "tool_result") continue;
+      for (const image of event.images ?? []) {
+        imageBytes += image.data.length + image.mime.length;
+        if (imageBytes > limit) throw new ThinkingPayloadTooLarge(imageBytes);
+      }
+    }
+  }
   const bytes = Math.ceil(Buffer.byteLength(JSON.stringify(frame), "utf8") / 3) * 3;
-  if (bytes > 4 * 1024 * 1024) throw new ThinkingPayloadTooLarge(bytes);
+  if (bytes > limit) throw new ThinkingPayloadTooLarge(bytes);
   return frame;
 }
 

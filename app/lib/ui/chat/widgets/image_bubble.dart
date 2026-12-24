@@ -5,8 +5,26 @@ import 'package:app/domain/session_state.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:flutter/material.dart';
 
-/// Ordered static image thumbnails plus an optional caption inside a user
-/// bubble. There is intentionally no full-screen or tap/zoom behavior.
+class ImagesOmittedNote extends StatelessWidget {
+  const ImagesOmittedNote(this.count, {super.key});
+
+  final int count;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(top: 4),
+    child: Text(
+      '$count ${count == 1 ? 'image' : 'images'} not shown (too large)',
+      style: context.typo.sansBody.copyWith(
+        color: context.colors.muted,
+        fontSize: 12,
+      ),
+    ),
+  );
+}
+
+/// Ordered static image thumbnails plus an optional caption in chat.
+/// There is intentionally no full-screen or tap/zoom behavior.
 class ImageBubble extends StatelessWidget {
   const ImageBubble({
     super.key,
@@ -26,7 +44,7 @@ class ImageBubble extends StatelessWidget {
   Widget build(BuildContext context) {
     final trimmedCaption = caption.trim();
     final colors = context.colors;
-    return Container(
+    final bubble = Container(
       decoration: BoxDecoration(
         color: colors.userBubble,
         borderRadius: BorderRadius.circular(12),
@@ -55,6 +73,8 @@ class ImageBubble extends StatelessWidget {
         ],
       ),
     );
+    // A stretching Column needs a finite width even in a horizontal viewport.
+    return LimitedBox(maxWidth: 300, child: bubble);
   }
 }
 
@@ -98,7 +118,31 @@ class _DecodedMessageImageState extends State<_DecodedMessageImage> {
       constraints: const BoxConstraints(maxHeight: ImageBubble.maxHeight),
       child: _bytes.isEmpty
           ? _broken(context)
-          : Image.memory(_bytes, fit: BoxFit.cover, gaplessPlayback: true),
+          : LayoutBuilder(
+              builder: (context, constraints) {
+                final ratio = MediaQuery.devicePixelRatioOf(context);
+                final width = constraints.maxWidth * ratio;
+                final height = constraints.maxHeight * ratio;
+                if (!width.isFinite ||
+                    !height.isFinite ||
+                    width <= 0 ||
+                    height <= 0) {
+                  return const SizedBox.shrink();
+                }
+                return Image(
+                  image: ResizeImage(
+                    MemoryImage(_bytes),
+                    width: width.ceil(),
+                    height: height.ceil(),
+                    policy: ResizeImagePolicy.fit,
+                  ),
+                  fit: BoxFit.cover,
+                  gaplessPlayback: true,
+                  errorBuilder: (context, error, stackTrace) =>
+                      _broken(context),
+                );
+              },
+            ),
     );
   }
 

@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:app/domain/session_state.dart';
 import 'package:app/protocol/protocol.dart';
+import 'package:app/ui/chat/widgets/image_bubble.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -75,6 +76,14 @@ class ToolRequestCard extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           children: [
             _buildHeader(context, color),
+            if (tool.images.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 300),
+                child: ImageBubble(images: tool.images),
+              ),
+            ],
+            if (tool.imagesOmitted > 0) ImagesOmittedNote(tool.imagesOmitted),
             if (expanded) ...[
               const SizedBox(height: 10),
               _buildCodeBlock(context),

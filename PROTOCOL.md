@@ -298,8 +298,8 @@ Detalhes em `plan/28-pi-commands.md`.
 
 ## Imagens (plan/30)
 
-`user_message` aceita um anexo de imagem inline (uma por mensagem hoje),
-opcional e retrocompatível — mensagem só-texto não muda no fio.
+`user_message` aceita imagens inline, opcionais e retrocompatíveis —
+mensagem só-texto não muda no fio.
 
 ### Wire
 ClientMessage `user_message` ganha `images?`:
@@ -312,6 +312,26 @@ ClientMessage `user_message` ganha `images?`:
 `WireImage = { data: string /* base64 */, mime: string }`. O echo ServerMessage
 `user_message` (broadcast a todos os owners) também carrega `images`, pra cada
 device renderizar o mesmo balão.
+
+No sentido Pi → app, `user_input` espelha `InputEvent.images` quando o cliente
+fornece imagens, por exemplo via RPC. No modo interativo padrão do Pi, colar
+uma imagem salva um arquivo temporário (`pi-clipboard-…`) e insere só o caminho
+no texto. A extensão não envia arquivos a partir de caminhos no prompt. A
+imagem aparece no app quando uma ferramenta como `Read` a devolve em
+`tool_result`. Ambos os eventos aceitam `images?: WireImage[]` e
+`images_omitted?: number` ao vivo e nos eventos de `session_history`:
+
+```jsonc
+{ "type": "user_input", "id": "local_1", "text": "",
+  "images": [{ "data": "<base64>", "mime": "image/png" }] }
+{ "type": "tool_result", "tool_call_id": "read-1", "result": "preview",
+  "images": [{ "data": "<base64>", "mime": "image/png" }], "images_omitted": 1 }
+```
+
+A extensão preserva a ordem dos blocos de imagem do SDK, converte `mimeType`
+em `mime` e mantém `text`, `result` ou `error` separado das imagens. Sem
+imagens para exibir, omite `images`. `images_omitted` só aparece quando uma
+ou mais imagens não couberam e indica quantas foram omitidas nesse evento.
 
 ### Mapeamento pro modelo
 O Pi monta o content multimodal do SDK na ordem **imagem(ns) → texto**:
@@ -328,6 +348,17 @@ tem `vision:false`.
 A imagem vai **inline** na `user_message` (base64), dentro do `ct` atual: no caminho App↔Pi ele pode ser encaminhado sem parse, mas é Base64 de JSON em claro, não ciphertext/E2E, e o operador do relay pode lê-lo. Custo: double-base64 (~+77%),
 aceito nesta fatia por usar imagem comprimida (~150–400 KB). Histórico/
 `session_sync` trafega os bytes (decisão #8). Canal binário fica pra Trilha 2.
+
+O relay estima o tamanho **decodificado** por `ct.len() * 3 / 4` (limite
+padrão de **4 MiB**). Em `user_input` e `tool_result` ao vivo, a extensão
+reserva margem: inclui imagens em ordem até a primeira que não couber em
+**3,5 MiB de JSON UTF-8** (incluindo texto, metadados e eventual contador),
+omitindo essa imagem e as seguintes. Se nem o contador couber, envia a
+mensagem original sem ele. O eco `user_message` não muda. No
+`session_sync`, vale o limite de **4 MiB** para o histórico inteiro: a
+extensão remove primeiro os eventos mais antigos (`truncated: true`). Se
+sobrar apenas um `user_input` ou `tool_result` grande demais, tenta reenviá-lo
+sem as imagens, com `images_omitted`, antes de descartá-lo.
 
 ---
 

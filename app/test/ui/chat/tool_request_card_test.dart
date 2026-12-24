@@ -89,6 +89,37 @@ void main() {
   });
 
   group('ToolRequestCard (informational)', () {
+    testWidgets('thumbnail and omission note are visible even when collapsed', (
+      tester,
+    ) async {
+      const tool = ToolEvent(
+        id: 'read',
+        toolCallId: 'read',
+        tool: 'Read',
+        args: {'path': 'preview.png'},
+        status: ToolEventStatus.completed,
+        images: [
+          MessageImage(
+            data:
+                'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==',
+            mime: 'image/png',
+          ),
+        ],
+        imagesOmitted: 2,
+      );
+      await tester.pumpWidget(_wrap(tool));
+      final provider =
+          tester.widget<Image>(find.byType(Image)).image as ResizeImage;
+      expect(provider.policy, ResizeImagePolicy.fit);
+      expect(provider.width, (300 * tester.view.devicePixelRatio).ceil());
+      expect(provider.height, (220 * tester.view.devicePixelRatio).ceil());
+      expect(find.text('2 images not shown (too large)'), findsOneWidget);
+      await tester.tap(find.text('READ'));
+      await tester.pump();
+      expect(find.byType(Image), findsOneWidget);
+      expect(find.text('2 images not shown (too large)'), findsOneWidget);
+    });
+
     for (final status in ToolEventStatus.values) {
       testWidgets(
         '$status starts collapsed and toggles existing details',

@@ -23,7 +23,7 @@ sealed class ChatMessage {
 /// authoritative).
 enum UserMsgStatus { pending, confirmed, failed }
 
-/// Plan/30 — an image attached to a user message. Carries the JPEG bytes
+/// An image attached to a user message or tool result. Carries image bytes
 /// base64-encoded plus its mime type, mirroring the SDK's `ImageContent`.
 /// Bytes always travel inline (decision #8: history replays the image too),
 /// so the bubble can render straight from [data] with no extra round-trip.
@@ -104,6 +104,7 @@ class UserMsg extends ChatMessage {
 
   /// Ordered images attached to this message. Empty for text-only messages.
   final List<MessageImage> images;
+  final int imagesOmitted;
   final List<MessageFile> files;
 
   UserMsg({
@@ -111,6 +112,7 @@ class UserMsg extends ChatMessage {
     required this.text,
     this.status = UserMsgStatus.confirmed,
     this.steering = false,
+    this.imagesOmitted = 0,
     List<MessageImage> images = const [],
     List<MessageFile> files = const [],
   }) : images = List.unmodifiable(images),
@@ -122,6 +124,7 @@ class UserMsg extends ChatMessage {
     status: status ?? this.status,
     steering: steering ?? this.steering,
     images: images,
+    imagesOmitted: imagesOmitted,
     files: files,
   );
 
@@ -132,6 +135,7 @@ class UserMsg extends ChatMessage {
       other.text == text &&
       other.status == status &&
       other.steering == steering &&
+      other.imagesOmitted == imagesOmitted &&
       _sameAttachments(other.images, images) &&
       _sameAttachments(other.files, files);
 
@@ -142,6 +146,7 @@ class UserMsg extends ChatMessage {
     status,
     steering,
     Object.hashAll(images),
+    imagesOmitted,
     Object.hashAll(files),
   );
 }
@@ -187,6 +192,9 @@ class ToolEvent extends ChatMessage {
   final dynamic result;
   final String? error;
 
+  final List<MessageImage> images;
+  final int imagesOmitted;
+
   const ToolEvent({
     required super.id,
     required this.toolCallId,
@@ -195,12 +203,16 @@ class ToolEvent extends ChatMessage {
     this.status = ToolEventStatus.pending,
     this.result,
     this.error,
+    this.images = const [],
+    this.imagesOmitted = 0,
   });
 
   ToolEvent copyWith({
     ToolEventStatus? status,
     dynamic result,
     String? error,
+    List<MessageImage>? images,
+    int? imagesOmitted,
   }) => ToolEvent(
     id: id,
     toolCallId: toolCallId,
@@ -209,6 +221,8 @@ class ToolEvent extends ChatMessage {
     status: status ?? this.status,
     result: result ?? this.result,
     error: error ?? this.error,
+    images: images ?? this.images,
+    imagesOmitted: imagesOmitted ?? this.imagesOmitted,
   );
 
   @override
@@ -216,10 +230,18 @@ class ToolEvent extends ChatMessage {
       other is ToolEvent &&
       other.id == id &&
       other.toolCallId == toolCallId &&
-      other.status == status;
+      other.status == status &&
+      other.imagesOmitted == imagesOmitted &&
+      _sameAttachments(other.images, images);
 
   @override
-  int get hashCode => Object.hash(id, toolCallId, status);
+  int get hashCode => Object.hash(
+    id,
+    toolCallId,
+    status,
+    imagesOmitted,
+    Object.hashAll(images),
+  );
 }
 
 /// Saved question + answer metadata from the retired pi-ask-user integration.
