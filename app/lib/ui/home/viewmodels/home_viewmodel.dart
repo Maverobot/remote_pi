@@ -3,17 +3,20 @@ import 'dart:async';
 import 'package:app/data/preferences/preferences.dart';
 import 'package:app/data/transport/connection_manager.dart';
 import 'package:app/data/transport/epk_encoding.dart';
+import 'package:app/domain/entities/session_group.dart';
+import 'package:app/domain/repositories/session_group_repository.dart';
 import 'package:app/pairing/storage.dart';
 import 'package:app/protocol/protocol.dart';
 import 'package:app/ui/core/viewmodel/viewmodel.dart';
 import 'package:app/ui/home/states/home_state.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 
-/// HomeViewModel — passive list of paired peers + live presence dots
-/// + rooms discovered on each peer (plan 17). A single tile per
-/// (peer, room).
+/// HomeViewModel — one tile per (peer, room), organized into phone-local
+/// groups followed by the remaining rooms on each machine.
 ///
 /// The WS connection is owned by [ConnectionManager] from app boot (plano
-/// 12). Home only:
+/// 12). Home:
+///   - manages session groups locally and reconciles them on peer changes
 ///   - reads the peer list from storage
 ///   - watches `presenceStream` + `roomsStream` to render dots / rooms
 ///     in real time
@@ -23,13 +26,17 @@ class HomeViewModel extends ViewModel<HomeState> {
   final PairingStorage _storage;
   final Preferences _prefs;
   final ConnectionManager _conn;
+  final SessionGroupRepository _groups;
+  int _loadVersion = 0;
   StreamSubscription<Map<String, PresenceState>>? _presenceSub;
   StreamSubscription<Map<String, List<RoomInfo>>>? _roomsSub;
   StreamSubscription<ConnectionStatus>? _statusSub;
   bool _relayConnected = false;
   bool _disposed = false;
+  bool _acceptingSuggestion = false;
+  bool _groupSaveFailed = false;
 
-  HomeViewModel(this._storage, this._prefs, this._conn)
+  HomeViewModel(this._storage, this._prefs, this._conn, this._groups)
     : super(const HomeLoading()) {
     _relayConnected = _conn.status is StatusOnline;
     _load();
@@ -69,20 +76,22 @@ class HomeViewModel extends ViewModel<HomeState> {
       _conn.isRoomWorking(epk, roomId);
 
   Future<void> _load() async {
+    final version = ++_loadVersion;
     final peers = await _storage.listPeers();
-    if (_disposed) return;
-    if (peers.isEmpty) {
-      emit(const HomeNoPeer());
-      return;
-    }
+    if (_disposed || version != _loadVersion) return;
+    final previous = state;
     // Make sure the relay is pushing updates for everyone we know about;
     // the call is idempotent so this is safe even mid-session. The same
     // subscribe also covers rooms (plan 17 — replay block in
     // ConnectionManager sends both presence and rooms subscribes).
-    _conn.subscribeToPeers(peers.map((p) => p.remoteEpk).toList());
-    emit(
+    if (peers.isNotEmpty) {
+      _conn.subscribeToPeers(peers.map((p) => p.remoteEpk).toList());
+    }
+    _publishRooms(
       HomeList(
         peers: peers,
+        relayConnected: _relayConnected,
+        filter: previous is HomeList ? previous.filter : HomeFilter.online,
         statusByEpk: _conn.presenceSnapshot,
         roomsByPeer: _conn.roomsSnapshot,
       ),
@@ -98,31 +107,44 @@ class HomeViewModel extends ViewModel<HomeState> {
   void _onRooms(Map<String, List<RoomInfo>> snapshot) {
     final s = state;
     if (s is! HomeList) return;
-    emit(s.copyWith(roomsByPeer: snapshot));
+    _publishRooms(s.copyWith(roomsByPeer: snapshot));
+  }
+
+  void _publishRooms(HomeList list) {
+    _publishGroups(list);
+    final saved = _groups.snapshot;
+    if (saved.groups.isNotEmpty || saved.dismissed.isNotEmpty) {
+      final paired = {
+        for (final peer in list.peers) toStandardB64(peer.remoteEpk),
+      };
+      final known = <SessionKey, SessionMember>{};
+      for (final peer in list.peers) {
+        final rooms = list.roomsByPeer[toStandardB64(peer.remoteEpk)];
+        if (rooms == null) continue;
+        for (final room in rooms) {
+          final member = _member(HomeItem(peer: peer, room: room));
+          known[member.key] = member;
+        }
+      }
+      unawaited(_editGroups(_groups.reconcile(paired, known)));
+    }
+  }
+
+  void _publishGroups(HomeList list) {
+    final saved = _groups.persistedSnapshot;
+    if (list.peers.isEmpty && saved.groups.isEmpty) {
+      emit(const HomeNoPeer());
+    } else {
+      emit(list.copyWith(sessionGroups: saved));
+    }
   }
 
   void _onStatus(ConnectionStatus status) {
     final next = status is StatusOnline;
     if (next == _relayConnected) return;
     _relayConnected = next;
-    // Trigger a re-render of any HomeList so tiles re-evaluate dot
-    // colour (room-live vs reconnecting).
     final s = state;
-    if (s is HomeList) {
-      // emit a duplicate-looking HomeList so context.watch() triggers
-      // even though peers / roomsByPeer / presence didn't change.
-      // Preserve `filter` — otherwise a status flip would silently reset
-      // the user's tab back to the Online default (and, because the new
-      // object would then differ, actually fire that reset).
-      emit(
-        HomeList(
-          peers: s.peers,
-          statusByEpk: s.statusByEpk,
-          roomsByPeer: s.roomsByPeer,
-          filter: s.filter,
-        ),
-      );
-    }
+    if (s is HomeList) emit(s.copyWith(relayConnected: next));
   }
 
   /// Plan-38 Fase 3 — switch the presence tab. No reload: it only swaps the
@@ -141,29 +163,192 @@ class HomeViewModel extends ViewModel<HomeState> {
   /// the `_relayConnected &&` is belt-and-suspenders that also documents
   /// intent: "online" requires a live relay.
   bool _online(HomeItem it) =>
-      _relayConnected && _conn.isRoomLive(it.peer.remoteEpk, it.room.roomId);
+      it.placeholder == null &&
+      _relayConnected &&
+      _conn.isRoomLive(it.peer.remoteEpk, it.room.roomId);
 
-  /// Plan-38 Fase 3 — the items the current [HomeList.filter] keeps. A pure
-  /// view over `state.items()`; returns `const []` outside a list state.
-  List<HomeItem> get visibleItems {
+  SessionKey _key(HomeItem item) =>
+      (epk: toStandardB64(item.peer.remoteEpk), roomId: item.room.roomId);
+
+  SessionMember _member(HomeItem item) =>
+      (key: _key(item), name: item.displayName, machine: item.machineLabel);
+
+  /// Pull members out of the sorted machine list in insertion order, before
+  /// filtering. A missing room is offline, never a second machine tile.
+  HomeSections get sections {
     final s = state;
-    if (s is! HomeList) return const [];
-    final all = s.items(normalizeEpk: normalizeEpkForLookup);
-    return switch (s.filter) {
-      HomeFilter.all => all,
-      HomeFilter.online => all.where(_online).toList(),
-      HomeFilter.offline => all.where((i) => !_online(i)).toList(),
+    if (s is! HomeList) return const HomeSections();
+    final peers = {for (final p in s.peers) toStandardB64(p.remoteEpk): p};
+    final remaining = {
+      for (final item in s.items(normalizeEpk: toStandardB64)) _key(item): item,
     };
+    var all = 0;
+    var online = 0;
+    bool visible(HomeItem item) {
+      all++;
+      final live = _online(item);
+      if (live) online++;
+      return switch (s.filter) {
+        HomeFilter.all => true,
+        HomeFilter.online => live,
+        HomeFilter.offline => !live,
+      };
+    }
+
+    final groups = <HomeGroup>[];
+    for (final group in s.sessionGroups.groups) {
+      final items = <HomeItem>[];
+      for (final member in group.members) {
+        final peer = peers[member.key.epk];
+        if (peer == null) continue;
+        final item =
+            remaining.remove(member.key) ??
+            HomeItem(
+              peer: peer,
+              room: RoomInfo(
+                roomId: member.key.roomId,
+                name: member.name.isEmpty ? member.key.roomId : member.name,
+                startedAt: 0,
+              ),
+              placeholder: member,
+            );
+        if (visible(item)) items.add(item);
+      }
+      if (items.isNotEmpty ||
+          (group.members.isEmpty && s.filter == HomeFilter.all)) {
+        groups.add((group: group, items: items));
+      }
+    }
+    final ungrouped = remaining.values.where(visible).toList();
+    return HomeSections(
+      groups: groups,
+      ungrouped: ungrouped,
+      counts: (all: all, online: online, offline: all - online),
+      suggestion: _suggestion(remaining.values, s.sessionGroups),
+    );
   }
 
-  /// Plan-38 Fase 3 — per-tab counts for the filter badges. Independent of
-  /// the active tab (each badge always shows its own slice's size).
-  ({int all, int online, int offline}) get counts {
+  List<HomeItem> get visibleItems => sections.items;
+  ({int all, int online, int offline}) get counts => sections.counts;
+
+  GroupSuggestion? _suggestion(Iterable<HomeItem> items, SessionGroups saved) {
+    final matches = <String, List<SessionMember>>{};
+    for (final item in items) {
+      final member = _member(item);
+      for (final name in {item.basename?.trim(), item.displayName.trim()}) {
+        if (name == null || name.isEmpty) continue;
+        (matches[name] ??= []).add(member);
+      }
+    }
+    for (final entry in matches.entries) {
+      final members = entry.value;
+      if (!members.any((m) => m.key.epk != members.first.key.epk)) continue;
+      // Two rooms can share both a basename and a display alias. Don't
+      // immediately offer that same set under its other name after dismissal.
+      final dismissed = saved.dismissed.entries.any(
+        (d) =>
+            listEquals(matches[d.key], members) &&
+            members.every((m) => d.value.contains(m.key)),
+      );
+      if (dismissed) continue;
+      return (name: entry.key, members: members);
+    }
+    return null;
+  }
+
+  bool takeGroupSaveFailure() {
+    final failed = _groupSaveFailed;
+    _groupSaveFailed = false;
+    return failed;
+  }
+
+  Future<void> _editGroups(Future<void> edit, {bool showAll = false}) async {
+    try {
+      await edit;
+    } on SessionGroupSaveException {
+      if (_disposed) return;
+      _groupSaveFailed = true;
+      final s = state;
+      if (s is HomeList) _publishGroups(s);
+      notifyListeners();
+      return;
+    }
+    if (_disposed) return;
     final s = state;
-    if (s is! HomeList) return (all: 0, online: 0, offline: 0);
-    final all = s.items(normalizeEpk: normalizeEpkForLookup);
-    final online = all.where(_online).length;
-    return (all: all.length, online: online, offline: all.length - online);
+    if (s is HomeList) {
+      _publishGroups(showAll ? s.copyWith(filter: HomeFilter.all) : s);
+    } else if (showAll && s is HomeNoPeer) {
+      _publishGroups(const HomeList(peers: [], filter: HomeFilter.all));
+    }
+  }
+
+  // A picker can outlive a room announcement, rename or disappearance.
+  SessionMember _currentMember(HomeItem item) {
+    final key = _key(item);
+    final s = state as HomeList;
+    final peer = s.peers.firstWhere((p) => p.remoteEpk == item.peer.remoteEpk);
+    final room = s.roomsByPeer[key.epk]
+        ?.where((r) => r.roomId == key.roomId)
+        .firstOrNull;
+    if (room != null) return _member(HomeItem(peer: peer, room: room));
+    return _groups.snapshot.groups
+            .expand((group) => group.members)
+            .where((member) => member.key == key)
+            .firstOrNull ??
+        _member(item);
+  }
+
+  bool _paired(HomeItem item) {
+    final s = state;
+    return s is HomeList &&
+        s.peers.any((p) => p.remoteEpk == item.peer.remoteEpk);
+  }
+
+  Future<void> createGroup(String name, {HomeItem? item}) async {
+    if (item != null && !_paired(item)) return;
+    await _editGroups(
+      _groups.create(name, [if (item != null) _currentMember(item)]),
+      showAll: item == null,
+    );
+  }
+
+  /// Both menu actions and drops use the same path; null means ungrouped.
+  Future<void> moveSession(HomeItem item, int? groupId) async {
+    if (!_paired(item)) return;
+    await _editGroups(
+      groupId == null
+          ? _groups.remove(_key(item))
+          : _groups.assign(groupId, _currentMember(item)),
+    );
+  }
+
+  Future<void> renameGroup(int id, String name) =>
+      _editGroups(_groups.rename(id, name));
+  Future<void> dissolveGroup(int id) => _editGroups(_groups.delete(id));
+  Future<void> dismissSuggestion(GroupSuggestion suggestion) => _editGroups(
+    _groups.dismiss(suggestion.name, suggestion.members.map((m) => m.key)),
+  );
+  Future<void> acceptSuggestion(GroupSuggestion suggestion) async {
+    if (_acceptingSuggestion) return;
+    _acceptingSuggestion = true;
+    try {
+      final peers = await _storage.listPeers();
+      if (_disposed) return;
+      final paired = {for (final peer in peers) toStandardB64(peer.remoteEpk)};
+      final assigned = {
+        for (final group in _groups.snapshot.groups)
+          for (final member in group.members) member.key,
+      };
+      final members = [
+        for (final member in suggestion.members)
+          if (paired.contains(member.key.epk) && !assigned.contains(member.key))
+            member,
+      ];
+      if (members.map((m) => m.key.epk).toSet().length < 2) return;
+      await _editGroups(_groups.create(suggestion.name, members));
+    } finally {
+      _acceptingSuggestion = false;
+    }
   }
 
   /// Remember which (peer, room) the user picked. Falls back to
@@ -213,8 +398,11 @@ class HomeViewModel extends ViewModel<HomeState> {
 
   /// Long-press menu — delete a cached room locally. Caller should
   /// gate on `!isRoomLive` (only offline rooms can be removed).
-  Future<void> deleteRoom(String epk, String roomId) =>
-      _conn.deleteCachedRoom(epk, roomId);
+  Future<void> deleteRoom(String epk, String roomId) async {
+    await _conn.deleteCachedRoom(epk, roomId);
+    final key = (epk: toStandardB64(epk), roomId: roomId);
+    await _editGroups(_groups.remove(key));
+  }
 
   @override
   void dispose() {

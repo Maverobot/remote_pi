@@ -1,4 +1,3 @@
-import 'package:app/data/transport/epk_encoding.dart';
 import 'package:app/pairing/storage.dart';
 import 'package:app/protocol/protocol.dart' show RoomInfo;
 import 'package:app/routing/adaptive.dart';
@@ -16,8 +15,7 @@ import 'package:provider/provider.dart';
 /// Plan-18 follow-up — iOS-style large title that collapses into a
 /// compact bar when scrolled. Built with `SliverAppBar +
 /// FlexibleSpaceBar`. Subtitle shows the first paired Mac + relay
-/// status. Body is sectioned by pairing always (single peer also
-/// gets the pairing header, per the mock).
+/// status. Phone-local groups precede the per-pairing list.
 class HomePage extends StatelessWidget {
   const HomePage({super.key});
 
@@ -26,6 +24,7 @@ class HomePage extends StatelessWidget {
     final colors = context.colors;
     final vm = context.watch<HomeViewModel>();
     final state = vm.state;
+    final sections = vm.sections;
 
     // Plan/tablet — tell the adaptive shell whether Home has anything to
     // list. On a zero-state (no Pi paired / empty list) the shell drops
@@ -34,11 +33,22 @@ class HomePage extends StatelessWidget {
     final isZeroState = switch (state) {
       HomeLoading() => false,
       HomeNoPeer() => true,
-      HomeList() => state.items(normalizeEpk: toStandardB64).isEmpty,
+      HomeList() => sections.counts.all == 0,
     };
     final shell = context.read<ShellLayout>();
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!context.mounted) return;
       shell.setZeroState(isZeroState);
+      if (vm.takeGroupSaveFailure()) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            const SnackBar(
+              content: Text("Couldn't save session groups."),
+              duration: Duration(seconds: 3),
+            ),
+          );
+      }
     });
 
     return Scaffold(
@@ -63,7 +73,7 @@ class HomePage extends StatelessWidget {
                 hasScrollBody: false,
                 child: _EmptyState(),
               ),
-              HomeList() => _buildListSlivers(context, vm, state),
+              HomeList() => _buildListSlivers(context, vm, state, sections),
             },
           ],
         ),
@@ -95,6 +105,7 @@ class HomePage extends StatelessWidget {
       toolbarHeight: 56,
       automaticallyImplyLeading: false,
       actions: [
+        if (state is! HomeLoading) const NewGroupButton(),
         IconButton(
           tooltip: 'Settings',
           icon: Icon(LucideIcons.settings, color: colors.muted2),
@@ -152,7 +163,7 @@ class HomePage extends StatelessWidget {
               // Compact title — fades IN as we collapse.
               Positioned(
                 left: 20,
-                right: 64, // leave space for the actions icon
+                right: 112, // leave space for the action icons
                 top: 0,
                 height: 56,
                 child: IgnorePointer(
@@ -203,7 +214,8 @@ class HomePage extends StatelessWidget {
   Widget _subtitleFor(BuildContext context, HomeViewModel vm, HomeState state) {
     final colors = context.colors;
     final connected = vm.isRelayConnected;
-    final awaitingPairing = state is HomeNoPeer;
+    final awaitingPairing =
+        state is HomeNoPeer || (state is HomeList && state.peers.isEmpty);
     final Color dotColor;
     final String statusLabel;
     final Color statusColor;
@@ -267,11 +279,12 @@ class HomePage extends StatelessWidget {
     BuildContext context,
     HomeViewModel vm,
     HomeList state,
+    HomeSections sections,
   ) {
-    final counts = vm.counts;
+    final counts = sections.counts;
     // Globally empty (paired Pi, no rooms at all): keep the original lonely
     // state and DON'T show the tabs — there's nothing to filter.
-    if (counts.all == 0) {
+    if (counts.all == 0 && state.sessionGroups.groups.isEmpty) {
       return const SliverFillRemaining(
         hasScrollBody: false,
         child: _LonelyEmptyState(),
@@ -288,47 +301,60 @@ class HomePage extends StatelessWidget {
       ),
     );
 
-    final visible = vm.visibleItems;
-    if (visible.isEmpty) {
-      // Items exist, but none match this tab → per-tab empty state beneath
-      // the tabs (which stay visible so the user can switch back).
-      return SliverMainAxisGroup(
-        slivers: [
-          tabs,
-          SliverFillRemaining(
-            hasScrollBody: false,
-            child: HomeFilterEmptyState(filter: state.filter),
+    final children = <Widget>[];
+    for (final section in sections.groups) {
+      children.add(
+        SessionGroupHeader(group: section.group, count: section.items.length),
+      );
+      for (final item in section.items) {
+        children.add(
+          _buildItemRowAt(context, vm, item, groupId: section.group.id),
+        );
+      }
+    }
+    if (sections.ungrouped.isEmpty &&
+        sections.groups.any((g) => g.items.isNotEmpty)) {
+      children.add(
+        SessionDropTarget(
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Text('Drop here to ungroup', style: context.typo.monoSmall),
           ),
-        ],
+        ),
       );
     }
-
-    // Build the per-peer groups over the VISIBLE items: each group is
-    // [header, tile, tile, …]. Plan-18 follow-up — always include a header
-    // even when there's a single Mac, per the mock. A peer with no visible
-    // item in this filter contributes no header (the `lastEpk` cursor only
-    // advances on rows we actually render).
-    final children = <Widget>[];
     String? lastEpk;
-    for (final it in visible) {
+    for (final it in sections.ungrouped) {
       if (it.peer.remoteEpk != lastEpk) {
-        children.add(PeerSectionHeader(peer: it.peer));
+        children.add(
+          SessionDropTarget(child: PeerSectionHeader(peer: it.peer)),
+        );
         lastEpk = it.peer.remoteEpk;
       }
-      children.add(_buildItemRowAt(context, vm, state, it));
+      children.add(SessionDropTarget(child: _buildItemRowAt(context, vm, it)));
     }
     return SliverMainAxisGroup(
       slivers: [
         tabs,
-        SliverPadding(
-          padding: const EdgeInsets.fromLTRB(0, 0, 0, 24),
-          sliver: SliverList(
-            delegate: SliverChildBuilderDelegate(
-              (ctx, i) => children[i],
-              childCount: children.length,
+        if (sections.suggestion case final suggestion?)
+          SliverToBoxAdapter(child: GroupSuggestionRow(suggestion: suggestion)),
+        if (children.isNotEmpty)
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(0, 0, 0, 24),
+            sliver: SliverList(
+              delegate: SliverChildBuilderDelegate(
+                (ctx, i) => children[i],
+                childCount: children.length,
+              ),
             ),
           ),
-        ),
+        if (state.peers.isEmpty)
+          const SliverFillRemaining(hasScrollBody: false, child: _EmptyState())
+        else if (children.isEmpty)
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: HomeFilterEmptyState(filter: state.filter),
+          ),
       ],
     );
   }
@@ -336,13 +362,15 @@ class HomePage extends StatelessWidget {
   Widget _buildItemRowAt(
     BuildContext context,
     HomeViewModel vm,
-    HomeList state,
-    HomeItem it,
-  ) {
+    HomeItem it, {
+    int? groupId,
+  }) {
     final colors = context.colors;
-    final isLive = vm.isRoomLive(it.peer.remoteEpk, it.room.roomId);
-    final isReconnecting = !vm.isRelayConnected;
-    final isWorking = vm.isRoomWorking(it.peer.remoteEpk, it.room.roomId);
+    final known = it.placeholder == null;
+    final isLive = known && vm.isRoomLive(it.peer.remoteEpk, it.room.roomId);
+    final isReconnecting = known && !vm.isRelayConnected;
+    final isWorking =
+        known && vm.isRoomWorking(it.peer.remoteEpk, it.room.roomId);
     // Plan/tablet — highlight the open session, but only in the two-pane
     // layout (on phone the list is covered by the pushed chat, so a
     // persistent highlight would be meaningless).
@@ -355,15 +383,31 @@ class HomePage extends StatelessWidget {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        SessionTile(
-          peer: it.peer,
-          isLive: isLive,
-          isReconnecting: isReconnecting,
-          isWorking: isWorking,
-          isSelected: isSelected,
-          room: it.room,
-          onOpen: () => _open(context, vm, it.peer, it.room),
-          onLongPress: () => _showSessionMenu(context, vm, it, isLive: isLive),
+        DraggableSession(
+          key: ValueKey((it.peer.remoteEpk, it.room.roomId)),
+          item: it,
+          groupId: groupId,
+          onMenu: () => showSessionMenu(
+            context,
+            it,
+            groupId: groupId,
+            isLive: isLive,
+            onRename: () => _promptRename(context, vm, it),
+            onDelete: () => _confirmDelete(context, vm, it),
+          ),
+          child: Opacity(
+            opacity: known ? 1 : 0.6,
+            child: SessionTile(
+              peer: it.peer,
+              machineLabel: groupId == null ? null : it.machineLabel,
+              isLive: isLive,
+              isReconnecting: isReconnecting,
+              isWorking: isWorking,
+              isSelected: isSelected,
+              room: it.room,
+              onOpen: known ? () => _open(context, vm, it.peer, it.room) : null,
+            ),
+          ),
         ),
         Divider(color: colors.border, height: 1),
       ],
@@ -373,62 +417,6 @@ class HomePage extends StatelessWidget {
   // ---------------------------------------------------------------------------
   // Long-press menu (preserved from prior plan-17 wiring)
   // ---------------------------------------------------------------------------
-
-  void _showSessionMenu(
-    BuildContext context,
-    HomeViewModel vm,
-    HomeItem it, {
-    required bool isLive,
-  }) {
-    showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: context.colors.bg,
-      builder: (sheetCtx) {
-        final colors = sheetCtx.colors;
-        return SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ListTile(
-                leading: Icon(LucideIcons.pencil, color: colors.accent),
-                title: Text(
-                  'Rename session',
-                  style: TextStyle(color: colors.text),
-                ),
-                onTap: () {
-                  Navigator.of(sheetCtx).pop();
-                  _promptRename(context, vm, it);
-                },
-              ),
-              ListTile(
-                leading: Icon(
-                  LucideIcons.trash2,
-                  color: isLive ? colors.muted : colors.error,
-                ),
-                enabled: !isLive,
-                title: Text(
-                  'Delete session (local only)',
-                  style: TextStyle(color: isLive ? colors.muted : colors.text),
-                ),
-                subtitle: isLive
-                    ? Text(
-                        'Only available when the room is offline',
-                        style: TextStyle(color: colors.muted, fontSize: 11),
-                      )
-                    : null,
-                onTap: isLive
-                    ? null
-                    : () {
-                        Navigator.of(sheetCtx).pop();
-                        _confirmDelete(context, vm, it);
-                      },
-              ),
-            ],
-          ),
-        );
-      },
-    );
-  }
 
   Future<void> _promptRename(
     BuildContext context,

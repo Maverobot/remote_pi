@@ -1,3 +1,4 @@
+import 'package:app/domain/entities/session_group.dart';
 import 'package:app/pairing/storage.dart';
 import 'package:app/protocol/protocol.dart';
 import 'package:flutter/foundation.dart' show listEquals, mapEquals;
@@ -31,17 +32,28 @@ class HomeItem {
   final PeerRecord peer;
   final RoomInfo room;
 
-  const HomeItem({required this.peer, required this.room});
+  final SessionMember? placeholder;
+
+  const HomeItem({required this.peer, required this.room, this.placeholder});
+
+  String get machineLabel {
+    final saved = placeholder?.machine;
+    if (saved != null && saved.isNotEmpty) return saved;
+    if (peer.nickname?.isNotEmpty == true) return peer.nickname!;
+    if (peer.sessionName.isNotEmpty) return peer.sessionName;
+    return peer.remoteEpk.length > 8
+        ? peer.remoteEpk.substring(0, 8)
+        : peer.remoteEpk;
+  }
+
+  String? get basename =>
+      room.cwd?.split('/').where((s) => s.isNotEmpty).lastOrNull;
 
   /// Display name preference: explicit room.name → cwd basename →
   /// `<peer-nickname>` → fallback session_name.
   String get displayName {
     if (room.name != null && room.name!.isNotEmpty) return room.name!;
-    final cwd = room.cwd;
-    if (cwd != null && cwd.isNotEmpty) {
-      final last = cwd.split('/').where((s) => s.isNotEmpty).toList();
-      if (last.isNotEmpty) return last.last;
-    }
+    if (basename case final label?) return label;
     if (peer.nickname != null && peer.nickname!.isNotEmpty) {
       return peer.nickname!;
     }
@@ -52,18 +64,40 @@ class HomeItem {
   bool operator ==(Object other) =>
       other is HomeItem &&
       other.peer.remoteEpk == peer.remoteEpk &&
-      other.room == room;
+      other.room == room &&
+      other.placeholder == placeholder;
 
   @override
-  int get hashCode => Object.hash(peer.remoteEpk, room);
+  int get hashCode => Object.hash(peer.remoteEpk, room, placeholder);
 }
 
-/// Paired peers + their live rooms + presence. Items are derived from
-/// `roomsByPeer`: a peer with no announced rooms yet still gets one
-/// synthetic item (`roomId='main'`) so the user can enter chat — that
-/// covers legacy Pis and the pre-room-announce window after reconnect.
+typedef HomeGroup = ({SessionGroup group, List<HomeItem> items});
+typedef GroupSuggestion = ({String name, List<SessionMember> members});
+
+class HomeSections {
+  final List<HomeGroup> groups;
+  final List<HomeItem> ungrouped;
+  final GroupSuggestion? suggestion;
+  final ({int all, int online, int offline}) counts;
+
+  const HomeSections({
+    this.groups = const [],
+    this.ungrouped = const [],
+    this.suggestion,
+    this.counts = (all: 0, online: 0, offline: 0),
+  });
+
+  List<HomeItem> get items => [
+    for (final section in groups) ...section.items,
+    ...ungrouped,
+  ];
+}
+
+/// Paired peers + their live rooms + presence and phone-local groups.
 class HomeList extends HomeState {
   final List<PeerRecord> peers;
+  final SessionGroups sessionGroups;
+  final bool relayConnected;
   final Map<String, PresenceState> statusByEpk;
   final Map<String, List<RoomInfo>> roomsByPeer;
 
@@ -74,6 +108,8 @@ class HomeList extends HomeState {
 
   const HomeList({
     required this.peers,
+    this.sessionGroups = const SessionGroups.empty(),
+    this.relayConnected = false,
     this.statusByEpk = const {},
     this.roomsByPeer = const {},
     this.filter = HomeFilter.online,
@@ -81,11 +117,15 @@ class HomeList extends HomeState {
 
   HomeList copyWith({
     List<PeerRecord>? peers,
+    SessionGroups? sessionGroups,
+    bool? relayConnected,
     Map<String, PresenceState>? statusByEpk,
     Map<String, List<RoomInfo>>? roomsByPeer,
     HomeFilter? filter,
   }) => HomeList(
     peers: peers ?? this.peers,
+    sessionGroups: sessionGroups ?? this.sessionGroups,
+    relayConnected: relayConnected ?? this.relayConnected,
     statusByEpk: statusByEpk ?? this.statusByEpk,
     roomsByPeer: roomsByPeer ?? this.roomsByPeer,
     filter: filter ?? this.filter,
@@ -150,6 +190,8 @@ class HomeList extends HomeState {
   bool operator ==(Object other) =>
       other is HomeList &&
       other.filter == filter &&
+      other.sessionGroups == sessionGroups &&
+      other.relayConnected == relayConnected &&
       listEquals(other.peers, peers) &&
       mapEquals(other.statusByEpk, statusByEpk) &&
       mapEquals(other.roomsByPeer, roomsByPeer);
@@ -157,6 +199,8 @@ class HomeList extends HomeState {
   @override
   int get hashCode => Object.hash(
     filter,
+    sessionGroups,
+    relayConnected,
     Object.hashAll(peers),
     Object.hashAllUnordered(
       statusByEpk.entries.map((e) => '${e.key}:${e.value.runtimeType}'),

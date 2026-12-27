@@ -7,6 +7,7 @@ import 'package:app/data/mesh/mesh_client.dart';
 import 'package:app/data/mesh/mesh_sync_service.dart';
 import 'package:app/data/local/boxes.dart';
 import 'package:app/data/preferences/preferences.dart';
+import 'package:app/data/repositories/hive_session_group_repository.dart';
 import 'package:app/data/repositories/home_read_repository.dart';
 import 'package:app/data/repositories/session_read_repository.dart';
 import 'package:app/data/sync/sync_service.dart';
@@ -24,6 +25,7 @@ import 'package:app/data/voice/speech_service.dart';
 import 'package:app/domain/contracts/dismissed_update_store.dart';
 import 'package:app/domain/contracts/update_checker.dart';
 import 'package:app/domain/contracts/url_opener.dart';
+import 'package:app/domain/repositories/session_group_repository.dart';
 import 'package:app/pairing/owner_identity_bridge.dart';
 import 'package:app/pairing/pair_request_flow.dart';
 import 'package:app/pairing/qr_scanner.dart';
@@ -126,6 +128,9 @@ Future<void> setupDependencies() async {
   );
 
   // Repositories
+  _injector.addRepository<SessionGroupRepository>(
+    HiveSessionGroupRepository.new,
+  );
   _injector.addRepository<IActionsRepository>(
     () => ActionsRepository(_injector.get<ConnectionManager>()),
   );
@@ -145,6 +150,7 @@ Future<void> setupDependencies() async {
       _injector.get<PairingStorage>(),
       _injector.get<Preferences>(),
       _injector.get<ConnectionManager>(),
+      _injector.get<SessionGroupRepository>(),
     ),
   );
   _injector.addViewModel<SettingsViewModel>(

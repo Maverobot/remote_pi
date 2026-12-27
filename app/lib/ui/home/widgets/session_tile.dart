@@ -21,7 +21,8 @@ class SessionTile extends StatelessWidget {
   /// currently producing a response. Highest-priority colour (blue).
   final bool isWorking;
   final RoomInfo? room;
-  final VoidCallback onOpen;
+  final String? machineLabel;
+  final VoidCallback? onOpen;
   /// Plan/tablet — `true` when this is the session shown in the tablet's
   /// detail pane. Paints the accent left-bar + faint fill from the mock.
   /// Always `false` on phone (no persistent selection there).
@@ -37,6 +38,7 @@ class SessionTile extends StatelessWidget {
     required this.isLive,
     required this.onOpen,
     this.room,
+    this.machineLabel,
     this.isReconnecting = false,
     this.isWorking = false,
     this.isSelected = false,
@@ -71,7 +73,11 @@ class SessionTile extends StatelessWidget {
                 _Avatar(name: _avatarName()),
                 const SizedBox(width: 14),
                 Expanded(
-                  child: _TitleBlock(peer: peer, room: room),
+                  child: _TitleBlock(
+                    peer: peer,
+                    room: room,
+                    machineLabel: machineLabel,
+                  ),
                 ),
                 _PresenceDot(
                   isLive: isLive,
@@ -137,7 +143,12 @@ class _PresenceDot extends StatelessWidget {
 class _TitleBlock extends StatelessWidget {
   final PeerRecord peer;
   final RoomInfo? room;
-  const _TitleBlock({required this.peer, required this.room});
+  final String? machineLabel;
+  const _TitleBlock({
+    required this.peer,
+    required this.room,
+    this.machineLabel,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -197,6 +208,13 @@ class _TitleBlock extends StatelessWidget {
             ),
           );
         }),
+        if (machineLabel != null)
+          Text(
+            machineLabel!,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: context.typo.monoSmall,
+          ),
       ],
     );
   }

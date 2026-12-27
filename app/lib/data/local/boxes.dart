@@ -1,12 +1,13 @@
 // Plan/31 — local SSOT box layer (Hive v2).
 //
-// Three families of box in a NEW namespace (`rp_v2`); v1 (`session_history`,
+// Four families of box in a NEW namespace (`rp_v2`); v1 (`session_history`,
 // the blob snapshot) is abandoned without migration (#6 — re-sync from the Pi
 // on first boot). The `runtime` box is VOLATILE: wiped on every boot (#3) so
 // connection/presence never report stale online across restarts.
 //
 //   DURABLE  msgs_<epk>__<roomId>   key = seq (int)        → MessageRecord
 //   DURABLE  sessions_index         key = <epk>:<roomId>   → SessionIndexRecord
+//   DURABLE  session_groups         key = groups           → SessionGroupsRecord
 //   VOLATILE runtime  (wiped@boot)  key = <epk>:<roomId>   → RuntimeRecord
 
 import 'package:app/data/transport/epk_encoding.dart';
@@ -14,6 +15,7 @@ import 'package:hive_flutter/hive_flutter.dart';
 
 const String _kNamespace = 'rp_v2';
 const String _kSessionsIndex = 'sessions_index';
+const String _kSessionGroups = 'session_groups';
 const String _kRuntime = 'runtime';
 
 /// Facade over the v2 Hive boxes. A single instance is shared by the
@@ -43,11 +45,14 @@ class LocalBoxes {
 
   static Future<void> _openCommon() async {
     await Hive.openBox<dynamic>(_kSessionsIndex);
+    await Hive.openBox<dynamic>(_kSessionGroups);
     final runtime = await Hive.openBox<dynamic>(_kRuntime);
     await runtime.clear(); // VOLATILE — zero on boot (#3)
   }
 
   Box<dynamic> sessionsIndexBox() => Hive.box<dynamic>(_kSessionsIndex);
+
+  Box<dynamic> sessionGroupsBox() => Hive.box<dynamic>(_kSessionGroups);
 
   Box<dynamic> runtimeBox() => Hive.box<dynamic>(_kRuntime);
 
