@@ -154,7 +154,7 @@ mcp.registerTool("agent_send", {
   inputSchema: {
     to: z.string().describe('Peer address from list_peers (form "<cwd>@<name>", or "<pc>:<cwd>@<name>" cross-PC) echoed verbatim, or "broadcast"'),
     body: z.unknown().describe("Message body — any JSON value"),
-    re: z.string().optional().describe("Optional: id of the message you are replying to"),
+    re: z.string().optional().describe("Optional: id (UUID) of the message you are replying to; not a label. Omit it to start a new topic"),
   },
 }, async ({ to, body, re }) => {
   if (!meshReady) return notReady();

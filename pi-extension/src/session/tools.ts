@@ -65,7 +65,8 @@ export function registerAgentTools(
     re: Type.Optional(Type.String({
       description:
         "Set this to the `id` of an incoming message when you are REPLYING to it. " +
-        "The peer correlates your answer with their original send via this field.",
+        "The peer correlates your answer with their original send via this field. " +
+        "Must be that message's id (a UUID), not a label; omit it to start a new topic.",
     })),
   });
 

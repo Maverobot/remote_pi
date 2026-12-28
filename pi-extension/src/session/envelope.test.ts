@@ -101,6 +101,14 @@ describe("serialize/parse roundtrip", () => {
     expect(parsed.re).toBe(origId);
   });
 
+  // The broker drops a non-UUID `re` without an ACK, so the sender must be
+  // told before anything is written instead of timing out.
+  test("a label as re is rejected with a clear error", () => {
+    expect(() => envelope("orq", "backend", "x", "hp-trailer-share-20261228"))
+      .toThrow(/re must be the id \(UUID\) of the message you are replying to/);
+    expect(() => envelope("orq", "backend", "x", "")).toThrow(EnvelopeError);
+  });
+
   test("broadcast (to is string)", () => {
     const env = envelope("orq", "broadcast", { event: "wave_started" });
     const parsed = parse(serialize(env).trim());

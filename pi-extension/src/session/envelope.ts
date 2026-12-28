@@ -153,5 +153,12 @@ export function envelope(
   body: unknown,
   re: string | null = null,
 ): Envelope {
+  // The broker drops envelopes whose `re` is not a UUID without an ACK, so
+  // the sender would only see a misleading timeout. Reject it here instead.
+  if (re !== null && !isUuid(re)) {
+    throw new EnvelopeError(
+      "re must be the id (UUID) of the message you are replying to; omit it to start a new topic",
+    );
+  }
   return { from, to, id: uuidv7(), re, body };
 }
